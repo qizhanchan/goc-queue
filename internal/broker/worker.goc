@@ -14,7 +14,7 @@ import (
 	"thread"
 	"time"
 
-	"github.com/qizhanchan/goc-leap/open-pkg/raft"
+	"github.com/qizhanchan/goc-raft"
 
 	"github.com/qizhanchan/goc-queue/internal/codec"
 	"github.com/qizhanchan/goc-queue/internal/meta"

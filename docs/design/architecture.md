@@ -7,7 +7,7 @@ HTTP 事件循环（每线程一个 Gateway，只路由，无状态）
    │ 按 hash(店铺) 分到分片；本机走内存队列，别的节点走一条 TCP 连接
    ▼
 worker 线程（每节点最多 4 个），各自独占一批 raft 组
-   ├─ raft.Core      每组一个，纯状态机（goc-leap/open-pkg/raft）
+   ├─ raft.Core      每组一个，纯状态机（github.com/qizhanchan/goc-raft）
    ├─ shard.State    复制的状态：消息索引、每订阅的确认位、死信、去重
    ├─ sched.Sched    只在 leader 上：公平调度、租约、定时器
    └─ wal.WAL        本 worker 所有组共用一份日志

@@ -8,6 +8,8 @@
 
 ## 快速开始
 
+需要 [goc](https://github.com/qizhanchan/goc)；脚本默认用 `../goc/bin/goc`，可用环境变量 `GOC` 指定。
+
 ```bash
 scripts/check.sh                 # 编译到 bin/，并跑全部测试
 bin/gqd -dir data                # 单节点，监听 127.0.0.1:8080

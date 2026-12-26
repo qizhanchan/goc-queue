@@ -20,7 +20,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/qizhanchan/goc-leap/open-pkg/raft"
+	"github.com/qizhanchan/goc-raft"
 
 	"github.com/qizhanchan/goc-queue/internal/codec"
 )

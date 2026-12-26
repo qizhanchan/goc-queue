@@ -90,7 +90,7 @@ namespace ── topic ── subscription（独立进度、独立公平策略�
 - **只在 leader 内存的**：租约（在途消息）、调度器状态。leader 切换后在途消息会重投，即默认 at-least-once。投递次数定期落 raft。
 - **不能直接用 goc-leap 现有的 raft 驱动**：`open-pkg/raft` 的 `Raft` 层每个组有自己的 raft 线程、apply 线程、每 peer 发送线程和独立 WAL，几十个组就是几百个线程和几十路 fsync；`internal/raftnode` 目前也只跑一个 meta 组。
 - **做法**：复用纯状态机 `raft.Core`（Step / Tick / Ready，无 I/O），本项目写一个 multi-raft 驱动：少量工作线程各管一批组、共享 WAL 合并 fsync、节点间一条连接批量发消息、心跳合并、统一快照。
-- 依赖方式：`goc.mod` 用 `replace` 指向 `../goc-leap/open-pkg/raft`；库需要改时改在 goc-leap。
+- 依赖方式：`goc.mod` 按版本依赖 [goc-raft](https://github.com/qizhanchan/goc-raft)（从 goc-leap 的 `open-pkg/raft` 独立出来）；库需要改时改在 goc-raft 并发新版本。
 
 ### 3.5 服务与接口
 
@@ -152,7 +152,7 @@ M2 放在分布式之前：公平调度是本项目的价值所在，单节点�
 
 1. 两级 key（`tenantKey` 管公平，`orderingKey` 管顺序）。
 2. 只做 HTTP/JSON，不做 gRPC，不兼容 Google Pub/Sub 客户端。
-3. raft 用 `replace` 依赖 goc-leap 的 `open-pkg/raft`，复用 `Core`，multi-raft 驱动写在本项目。
+3. raft 依赖独立发布的 goc-raft，复用 `Core`，multi-raft 驱动写在本项目。
 4. 规模按 §5 估计。如果你有真实数字（店铺数、峰值 TPS、消息大小、积压时长），以你的为准。
 5. 默认投递语义 at-least-once，exactly-once 放到 M6。
 

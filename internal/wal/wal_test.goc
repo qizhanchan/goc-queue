@@ -4,7 +4,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/qizhanchan/goc-leap/open-pkg/raft"
+	"github.com/qizhanchan/goc-raft"
 )
 
 func ent(i, term uint64, s string) raft.Log {

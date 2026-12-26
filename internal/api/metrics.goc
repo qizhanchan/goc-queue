@@ -1,0 +1,71 @@
+package api
+
+import (
+	"fmt"
+	"net/http"
+	"strings"
+
+	"github.com/qizhanchan/goc-queue/internal/broker"
+	"github.com/qizhanchan/goc-queue/internal/model"
+)
+
+func one(b *strings.Builder, name, kind, help string, v uint64) {
+	fmt.Fprintf(b, "# HELP %s %s\n# TYPE %s %s\n%s %d\n", name, help, name, kind, name, v)
+}
+
+func gauge(b *strings.Builder, cfg *const model.Config, totals *const map[uint32]broker.SubTotals, name, help string, v func(t broker.SubTotals) int) {
+	fmt.Fprintf(b, "# HELP %s %s\n# TYPE %s gauge\n", name, help, name)
+	for i := 0; i < len(cfg.Subs); i++ {
+		fmt.Fprintf(b, "%s{subscription=\"%s\"} %d\n", name, cfg.Subs[i].Name, v((*totals)[cfg.Subs[i].ID]))
+	}
+}
+
+// metrics writes the Prometheus text form. Tenants are not labels: there
+// are too many. Ask /v1/subscriptions/{s}/backlog for the busiest.
+func (a *const API) metrics(w *http.ResponseWriter) {
+	var b strings.Builder
+	c := &a.g.Sh.Count
+	one(&b, "gq_published_total", "counter", "Messages stored by shards led here.", c.Published.Get().Load())
+	one(&b, "gq_publish_refused_total", "counter", "Messages refused by limits or as duplicates.", c.Refused.Get().Load())
+	one(&b, "gq_delivered_total", "counter", "Deliveries handed out.", c.Delivered.Get().Load())
+	one(&b, "gq_acked_total", "counter", "Deliveries acknowledged.", c.Acked.Get().Load())
+	one(&b, "gq_nacked_total", "counter", "Deliveries refused by consumers.", c.Nacked.Get().Load())
+	one(&b, "gq_expired_total", "counter", "Deliveries whose deadline passed.", c.Expired.Get().Load())
+	one(&b, "gq_pushed_total", "counter", "Push deliveries accepted by endpoints.", c.Pushed.Get().Load())
+	one(&b, "gq_push_failed_total", "counter", "Push deliveries that failed.", c.PushFailed.Get().Load())
+	one(&b, "gq_wal_syncs_total", "counter", "fsyncs of the write-ahead logs.", c.Syncs.Get().Load())
+	one(&b, "gq_wal_bytes_total", "counter", "Bytes written to the write-ahead logs.", c.WalBytes.Get().Load())
+	one(&b, "gq_snapshots_total", "counter", "Shard snapshots written.", c.Snapshots.Get().Load())
+	one(&b, "gq_waiting_pulls", "gauge", "Pulls waiting for messages.", uint64(a.g.Sh.Hub.Waiting()))
+	ws, sum := c.Waits()
+	fmt.Fprintf(&b, "# HELP gq_delivery_wait_seconds Time from publishing to the first delivery.\n# TYPE gq_delivery_wait_seconds histogram\n")
+	n := uint64(0)
+	for i := 0; i < len(broker.WaitBounds); i++ {
+		n += ws[i]
+		fmt.Fprintf(&b, "gq_delivery_wait_seconds_bucket{le=\"%g\"} %d\n", float64(broker.WaitBounds[i])/1000, n)
+	}
+	n += ws[len(broker.WaitBounds)]
+	fmt.Fprintf(&b, "gq_delivery_wait_seconds_bucket{le=\"+Inf\"} %d\ngq_delivery_wait_seconds_sum %g\ngq_delivery_wait_seconds_count %d\n", n, float64(sum)/1000, n)
+
+	fmt.Fprintf(&b, "# HELP gq_shard_messages Messages stored per shard.\n# TYPE gq_shard_messages gauge\n")
+	stats := a.g.Sh.Stats()
+	leads := 0
+	for _, s := range stats {
+		if s.Leader == a.g.Sh.Self {
+			leads++
+		}
+		if s.Shard > 0 {
+			fmt.Fprintf(&b, "gq_shard_messages{shard=\"%d\"} %d\n", s.Shard, s.Messages)
+		}
+	}
+	one(&b, "gq_groups_led", "gauge", "Raft groups this node leads.", uint64(leads))
+
+	cfg := a.g.Sh.Config()
+	totals := a.g.Sh.SubTotals()
+	gauge(&b, &cfg, &totals, "gq_subscription_queued", "Messages waiting, on shards led here.", func(t broker.SubTotals) int { return t.Queued })
+	gauge(&b, &cfg, &totals, "gq_subscription_inflight", "Deliveries not settled yet, on shards led here.", func(t broker.SubTotals) int { return t.Inflight })
+	gauge(&b, &cfg, &totals, "gq_subscription_dead", "Dead letters, on shards led here.", func(t broker.SubTotals) int { return t.Dead })
+	gauge(&b, &cfg, &totals, "gq_subscription_active_tenants", "Tenants with messages waiting or in flight, on shards led here.", func(t broker.SubTotals) int { return t.Tenants })
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+	_, _ = w.Write([]const byte(b.String()))
+}

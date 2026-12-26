@@ -1,0 +1,321 @@
+// Package model holds the configuration objects every part of goc-queue
+// shares: topics, subscriptions, retained snapshots and tenant policies,
+// with their binary and JSON forms.
+package model
+
+import (
+	"github.com/qizhanchan/goc-queue/internal/codec"
+)
+
+const (
+	// MaxSlots is how many subscriptions plus snapshots a topic can have:
+	// each owns one bit of every message's pending mask.
+	MaxSlots = 64
+
+	MaxMessageBytes  = 10 << 20
+	MaxKeyBytes      = 1024
+	MaxAttributes    = 100
+	MaxPublishBatch  = 1000
+	MaxPullBatch     = 1000
+	Priorities       = 3 // 0 high, 1 normal, 2 low
+	DefaultAckMs     = int64(30_000)
+	MinAckMs         = int64(100)
+	MaxAckMs         = int64(3_600_000)
+	DefaultRetainMs  = int64(7 * 24 * 3600 * 1000)
+	MaxRetainMs      = int64(31 * 24 * 3600 * 1000)
+	DefaultMinBackMs = int64(1000)
+	DefaultMaxBackMs = int64(600_000)
+)
+
+type Topic struct {
+	ID   uint32 `json:"id"`
+	Name string `json:"name"`
+	// RetainAckedMs keeps messages this long after publishing even when every
+	// subscription has acked them, so a subscription can seek back.
+	RetainAckedMs int64 `json:"retainAckedMs"`
+}
+
+type Sub struct {
+	ID      uint32 `json:"id"`
+	Name    string `json:"name"`
+	TopicID uint32 `json:"-"`
+	Topic   string `json:"topic"`
+	Slot    int    `json:"-"`
+
+	AckDeadlineMs int64 `json:"ackDeadlineMs"`
+	// MaxAttempts moves a message to the dead letters after that many failed
+	// deliveries; 0 retries forever.
+	MaxAttempts  int   `json:"maxAttempts"`
+	MinBackoffMs int64 `json:"minBackoffMs"`
+	MaxBackoffMs int64 `json:"maxBackoffMs"`
+	RetentionMs  int64 `json:"retentionMs"`
+	// MaxTenantInflight is a hard cap on one tenant's unacked deliveries; 0
+	// leaves only the relative limit fairness applies.
+	MaxTenantInflight int    `json:"maxTenantInflight"`
+	Ordered           bool   `json:"ordered"`
+	ExactlyOnce       bool   `json:"exactlyOnce"`
+	Paused            bool   `json:"paused"`
+	Filter            string `json:"filter"`
+	// PushEndpoint makes this a push subscription; a tenant policy may
+	// override it per tenant.
+	PushEndpoint    string `json:"pushEndpoint"`
+	PushConcurrency int    `json:"pushConcurrency"`
+}
+
+// Snapshot is a subscription's acknowledgement state kept for a later seek:
+// it holds its own slot, so what it still needs is not deleted.
+type Snapshot struct {
+	ID        uint32 `json:"id"`
+	Name      string `json:"name"`
+	TopicID   uint32 `json:"-"`
+	Topic     string `json:"topic"`
+	Slot      int    `json:"-"`
+	SourceSub uint32 `json:"-"`
+	Filter    string `json:"-"`
+	ExpiresMs int64  `json:"expiresMs"`
+}
+
+// Split spreads one hot tenant over several shards.
+type Split struct {
+	Tenant string `json:"tenant"`
+	Ways   int    `json:"ways"`
+}
+
+// Config is everything the shards need to know, versioned. The meta group
+// owns it; every shard gets it through its own log, so all replicas of a
+// shard switch at the same entry.
+type Config struct {
+	Version   uint64
+	Topics    Vec[Topic]
+	Subs      Vec[Sub]
+	Snapshots Vec[Snapshot]
+	Splits    Vec[Split]
+}
+
+// Policy is one tenant's settings.
+type Policy struct {
+	// Weight is the tenant's share relative to others, 100 = normal.
+	Weight      int `json:"weight"`
+	MaxInflight int `json:"maxInflight"`
+	// DeliverPerSec and PublishPerSec limit rates, 0 = no limit.
+	DeliverPerSec float64 `json:"deliverPerSec"`
+	PublishPerSec float64 `json:"publishPerSec"`
+	// MaxBacklog refuses publishes past that many stored messages.
+	MaxBacklog   int64  `json:"maxBacklog"`
+	Paused       bool   `json:"paused"`
+	PushEndpoint string `json:"pushEndpoint"`
+}
+
+const NormalWeight = 100
+
+func DefaultPolicy() Policy { return Policy{Weight: NormalWeight} }
+
+func (p *const Policy) IsDefault() bool { return *p == DefaultPolicy() }
+
+func PutPolicy(b *Vec[byte], p *const Policy) {
+	codec.PutU(b, uint64(p.Weight))
+	codec.PutU(b, uint64(p.MaxInflight))
+	codec.PutU(b, uint64(p.DeliverPerSec*1000))
+	codec.PutU(b, uint64(p.PublishPerSec*1000))
+	codec.PutI(b, p.MaxBacklog)
+	codec.PutBool(b, p.Paused)
+	codec.PutStr(b, p.PushEndpoint)
+}
+
+func GetPolicy(d *codec.Dec) Policy {
+	var p Policy
+	p.Weight = d.Int()
+	p.MaxInflight = d.Int()
+	p.DeliverPerSec = float64(d.U()) / 1000
+	p.PublishPerSec = float64(d.U()) / 1000
+	p.MaxBacklog = d.I()
+	p.Paused = d.Bool()
+	p.PushEndpoint = d.Str()
+	return p
+}
+
+func (c *const Config) Clone() Config {
+	var out Config
+	out.Version = c.Version
+	out.Topics = append(out.Topics, c.Topics[:]...)
+	out.Subs = append(out.Subs, c.Subs[:]...)
+	out.Snapshots = append(out.Snapshots, c.Snapshots[:]...)
+	out.Splits = append(out.Splits, c.Splits[:]...)
+	return move out
+}
+
+func PutConfig(b *Vec[byte], c *const Config) {
+	codec.PutU(b, c.Version)
+	codec.PutU(b, uint64(len(c.Topics)))
+	for i := 0; i < len(c.Topics); i++ {
+		t := &c.Topics[i]
+		codec.PutU(b, uint64(t.ID))
+		codec.PutStr(b, t.Name)
+		codec.PutI(b, t.RetainAckedMs)
+	}
+	codec.PutU(b, uint64(len(c.Subs)))
+	for i := 0; i < len(c.Subs); i++ {
+		s := &c.Subs[i]
+		codec.PutU(b, uint64(s.ID))
+		codec.PutStr(b, s.Name)
+		codec.PutU(b, uint64(s.TopicID))
+		codec.PutStr(b, s.Topic)
+		codec.PutU(b, uint64(s.Slot))
+		codec.PutI(b, s.AckDeadlineMs)
+		codec.PutU(b, uint64(s.MaxAttempts))
+		codec.PutI(b, s.MinBackoffMs)
+		codec.PutI(b, s.MaxBackoffMs)
+		codec.PutI(b, s.RetentionMs)
+		codec.PutU(b, uint64(s.MaxTenantInflight))
+		codec.PutBool(b, s.Ordered)
+		codec.PutBool(b, s.ExactlyOnce)
+		codec.PutBool(b, s.Paused)
+		codec.PutStr(b, s.Filter)
+		codec.PutStr(b, s.PushEndpoint)
+		codec.PutU(b, uint64(s.PushConcurrency))
+	}
+	codec.PutU(b, uint64(len(c.Snapshots)))
+	for i := 0; i < len(c.Snapshots); i++ {
+		s := &c.Snapshots[i]
+		codec.PutU(b, uint64(s.ID))
+		codec.PutStr(b, s.Name)
+		codec.PutU(b, uint64(s.TopicID))
+		codec.PutStr(b, s.Topic)
+		codec.PutU(b, uint64(s.Slot))
+		codec.PutU(b, uint64(s.SourceSub))
+		codec.PutStr(b, s.Filter)
+		codec.PutI(b, s.ExpiresMs)
+	}
+	codec.PutU(b, uint64(len(c.Splits)))
+	for i := 0; i < len(c.Splits); i++ {
+		codec.PutStr(b, c.Splits[i].Tenant)
+		codec.PutU(b, uint64(c.Splits[i].Ways))
+	}
+}
+
+func GetConfig(d *codec.Dec) Config {
+	var c Config
+	c.Version = d.U()
+	n := d.Count()
+	for i := 0; i < n && !d.Bad(); i++ {
+		id := uint32(d.U())
+		name := d.Str()
+		c.Topics = append(c.Topics, Topic{ID: id, Name: name, RetainAckedMs: d.I()})
+	}
+	n = d.Count()
+	for i := 0; i < n && !d.Bad(); i++ {
+		var s Sub
+		s.ID = uint32(d.U())
+		s.Name = d.Str()
+		s.TopicID = uint32(d.U())
+		s.Topic = d.Str()
+		s.Slot = d.Int()
+		s.AckDeadlineMs = d.I()
+		s.MaxAttempts = d.Int()
+		s.MinBackoffMs = d.I()
+		s.MaxBackoffMs = d.I()
+		s.RetentionMs = d.I()
+		s.MaxTenantInflight = d.Int()
+		s.Ordered = d.Bool()
+		s.ExactlyOnce = d.Bool()
+		s.Paused = d.Bool()
+		s.Filter = d.Str()
+		s.PushEndpoint = d.Str()
+		s.PushConcurrency = d.Int()
+		c.Subs = append(c.Subs, s)
+	}
+	n = d.Count()
+	for i := 0; i < n && !d.Bad(); i++ {
+		var s Snapshot
+		s.ID = uint32(d.U())
+		s.Name = d.Str()
+		s.TopicID = uint32(d.U())
+		s.Topic = d.Str()
+		s.Slot = d.Int()
+		s.SourceSub = uint32(d.U())
+		s.Filter = d.Str()
+		s.ExpiresMs = d.I()
+		c.Snapshots = append(c.Snapshots, s)
+	}
+	n = d.Count()
+	for i := 0; i < n && !d.Bad(); i++ {
+		t := d.Str()
+		c.Splits = append(c.Splits, Split{Tenant: t, Ways: d.Int()})
+	}
+	return move c
+}
+
+func (c *const Config) SubByName(name string) ?*const Sub from c {
+	for i := 0; i < len(c.Subs); i++ {
+		if c.Subs[i].Name == name {
+			return &c.Subs[i]
+		}
+	}
+	return nil
+}
+
+func (c *const Config) TopicByName(name string) ?*const Topic from c {
+	for i := 0; i < len(c.Topics); i++ {
+		if c.Topics[i].Name == name {
+			return &c.Topics[i]
+		}
+	}
+	return nil
+}
+
+func (c *const Config) SnapshotByName(name string) ?*const Snapshot from c {
+	for i := 0; i < len(c.Snapshots); i++ {
+		if c.Snapshots[i].Name == name {
+			return &c.Snapshots[i]
+		}
+	}
+	return nil
+}
+
+// Ways is how many shards a tenant is spread over.
+func (c *const Config) Ways(tenant string) int {
+	for i := 0; i < len(c.Splits); i++ {
+		if c.Splits[i].Tenant == tenant && c.Splits[i].Ways > 1 {
+			return c.Splits[i].Ways
+		}
+	}
+	return 1
+}
+
+// Hash is the stable hash keys are placed by (FNV-1a with a final mix, so
+// near-equal keys such as shop-1, shop-2 spread).
+func Hash(s string) uint64 {
+	h := uint64(14695981039346656037)
+	for i := 0; i < len(s); i++ {
+		h = (h ^ uint64(s[i])) * 1099511628211
+	}
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	return h
+}
+
+// ShardOf is the shard of a tenant: way selects one of the shards of a
+// split tenant (0 otherwise).
+func ShardOf(tenant string, way, ways, shards int) int {
+	base := int(Hash(tenant) % uint64(shards))
+	if ways <= 1 {
+		return base
+	}
+	return (base + way%ways) % shards
+}
+
+// ValidName reports whether s can name a topic, subscription or snapshot.
+func ValidName(s string) bool {
+	if len(s) == 0 || len(s) > 255 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return s[0] != '.' && s[0] != '-'
+}

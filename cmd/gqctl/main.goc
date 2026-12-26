@@ -1,0 +1,240 @@
+// Command gqctl administers a goc-queue cluster.
+//
+// The node is GQ_URL (default http://127.0.0.1:8080), the token GQ_ADMIN_TOKEN.
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"exec"
+)
+
+const usage = `usage: gqctl <command>
+
+  topics                              list topics
+  topic <name> [json]                 create or change a topic: '{"retainAckedMs":3600000}'
+  rm-topic <name>
+  subs                                list subscriptions
+  sub <name> <topic> [json]           create or change a subscription: '{"ordered":true,"maxAttempts":5}'
+  rm-sub <name>
+  publish <topic> <tenant> <text>
+  pull <sub> [max]                    pull without acking
+  backlog <sub>                       totals and the busiest tenants
+  tenant <name> <json>                a tenant's policy: '{"weight":200,"paused":false}'
+  dead <sub> [tenant]                 dead letters
+  redrive <sub> [tenant]              put dead letters back in the queue
+  purge <sub> <tenant>                drop a tenant's messages
+  snapshot <name> <sub>               keep a subscription's position
+  seek <sub> <unix ms | snapshot>
+  cluster                             nodes, leaders, this node's shards
+  drain <node> | undrain <node> | rm-node <node>
+`
+
+func die(msg string) {
+	e := os.Stderr()
+	_, _ = e.WriteString("gqctl: " + msg + "\n")
+	os.Exit(1)
+}
+
+func call(method, path, body string) string {
+	base := os.Getenv("GQ_URL")
+	if base == "" {
+		base = "http://127.0.0.1:8080"
+	}
+	u := strings.TrimRight(base, "/") + path
+	rt, err := exec.New()
+	if err != nil {
+		die(err.Error())
+		return ""
+	}
+	out, bad := "", ""
+	berr := rt.Block(async func() {
+		c := http.NewClient(rt)
+		c.Timeout = 30 * time.Second
+		r := strings.NewReader(body)
+		req, rerr := http.NewRequest(method, u, &r)
+		if rerr != nil {
+			bad = rerr.Error()
+			return
+		}
+		if t := os.Getenv("GQ_ADMIN_TOKEN"); t != "" {
+			req.Header.Set("Authorization", "Bearer "+t)
+		}
+		resp, derr := await c.Do(&req)
+		if derr != nil {
+			bad = derr.Error()
+			return
+		}
+		if resp.Body != nil {
+			if b, e := io.ReadAll(&resp.Body); e == nil {
+				out = string(move b)
+			}
+		}
+		if resp.StatusCode != 200 {
+			bad = out
+		}
+	})
+	if berr != nil {
+		die(berr.Error())
+	}
+	if bad != "" {
+		die(bad)
+	}
+	return out
+}
+
+func quote(s string) string {
+	b, err := json.Marshal(&s)
+	if err != nil {
+		return "\"\""
+	}
+	return string(move b)
+}
+
+// with adds a member to a JSON object.
+func with(obj, key, value string) string {
+	o := strings.TrimSpace(obj)
+	if !strings.HasPrefix(o, "{") {
+		die("not a JSON object: " + obj)
+	}
+	rest := strings.TrimSpace(o[1:])
+	if rest == "}" {
+		return "{" + quote(key) + ":" + value + "}"
+	}
+	return "{" + quote(key) + ":" + value + "," + rest
+}
+
+type node struct {
+	ID       string `json:"id"`
+	RPC      string `json:"rpc"`
+	HTTP     string `json:"http"`
+	Draining bool   `json:"draining"`
+	Alive    bool   `json:"alive"`
+	Leads    int    `json:"leads"`
+}
+
+type shardStat struct {
+	Shard    int    `json:"shard"`
+	Leader   string `json:"leader"`
+	Applied  uint64 `json:"applied"`
+	Messages int    `json:"messages"`
+	Tenants  int    `json:"tenants"`
+	Queued   int    `json:"queued"`
+	Inflight int    `json:"inflight"`
+}
+
+type cluster struct {
+	Self   string         `json:"self"`
+	Shards int            `json:"shards"`
+	Meta   string         `json:"metaLeader"`
+	Config uint64         `json:"configVersion"`
+	Nodes  Vec[node]      `json:"nodes"`
+	Local  Vec[shardStat] `json:"local"`
+}
+
+func showCluster() {
+	var c cluster
+	if err := json.Unmarshal([]const byte(call("GET", "/v1/cluster", "")), &c); err != nil {
+		die(err.Error())
+	}
+	fmt.Printf("%d shards, configuration %d, meta leader %s\n\n%-12s %-22s %-22s %-6s %-9s %s\n", c.Shards, c.Config, c.Meta, "NODE", "RPC", "HTTP", "ALIVE", "DRAINING", "LEADS")
+	for _, n := range c.Nodes {
+		fmt.Printf("%-12s %-22s %-22s %-6v %-9v %d\n", n.ID, n.RPC, n.HTTP, n.Alive, n.Draining, n.Leads)
+	}
+	fmt.Printf("\non %s:\n%-6s %-12s %10s %10s %10s %10s %10s\n", c.Self, "SHARD", "LEADER", "APPLIED", "MESSAGES", "TENANTS", "QUEUED", "INFLIGHT")
+	for _, s := range c.Local {
+		if s.Shard > 0 {
+			fmt.Printf("%-6d %-12s %10d %10d %10d %10d %10d\n", s.Shard, s.Leader, s.Applied, s.Messages, s.Tenants, s.Queued, s.Inflight)
+		}
+	}
+}
+
+func main() {
+	a := os.Args()
+	n := len(a) - 2
+	arg := func(i int, def string) string {
+		if n >= i {
+			return a[1+i]
+		}
+		return def
+	}
+	if n < 0 {
+		fmt.Print(usage)
+		os.Exit(2)
+	}
+	least := func(k int) {
+		if n < k {
+			fmt.Print(usage)
+			os.Exit(2)
+		}
+	}
+	p := func(i int) string { return url.PathEscape(arg(i, "")) }
+	switch a[1] {
+	case "topics":
+		fmt.Println(call("GET", "/v1/topics", ""))
+	case "topic":
+		least(1)
+		fmt.Println(call("PUT", "/v1/topics/"+p(1), arg(2, "{}")))
+	case "rm-topic":
+		least(1)
+		fmt.Println(call("DELETE", "/v1/topics/"+p(1), ""))
+	case "subs":
+		fmt.Println(call("GET", "/v1/subscriptions", ""))
+	case "sub":
+		least(2)
+		fmt.Println(call("PUT", "/v1/subscriptions/"+p(1), with(arg(3, "{}"), "topic", quote(a[3]))))
+	case "rm-sub":
+		least(1)
+		fmt.Println(call("DELETE", "/v1/subscriptions/"+p(1), ""))
+	case "publish":
+		least(3)
+		fmt.Println(call("POST", "/v1/topics/"+p(1)+"/publish", "{\"messages\":[{\"tenant\":"+quote(a[3])+",\"text\":"+quote(a[4])+"}]}"))
+	case "pull":
+		least(1)
+		fmt.Println(call("POST", "/v1/subscriptions/"+p(1)+"/pull", "{\"max\":"+arg(2, "10")+"}"))
+	case "backlog":
+		least(1)
+		fmt.Println(call("GET", "/v1/subscriptions/"+p(1)+"/backlog", ""))
+	case "tenant":
+		least(2)
+		fmt.Println(call("PUT", "/v1/tenants/"+p(1), a[3]))
+	case "dead":
+		least(1)
+		fmt.Println(call("GET", "/v1/subscriptions/"+p(1)+"/dead?tenant="+url.QueryEscape(arg(2, "")), ""))
+	case "redrive":
+		least(1)
+		fmt.Println(call("POST", "/v1/subscriptions/"+p(1)+"/dead/redrive", "{\"tenant\":"+quote(arg(2, ""))+"}"))
+	case "purge":
+		least(2)
+		fmt.Println(call("POST", "/v1/subscriptions/"+p(1)+"/purge", "{\"tenant\":"+quote(a[3])+"}"))
+	case "snapshot":
+		least(2)
+		fmt.Println(call("PUT", "/v1/snapshots/"+p(1), "{\"subscription\":"+quote(a[3])+"}"))
+	case "seek":
+		least(2)
+		to := a[3]
+		body := "{\"snapshot\":" + quote(to) + "}"
+		if strings.Trim(to, "0123456789") == "" {
+			body = "{\"timeMs\":" + to + "}"
+		}
+		fmt.Println(call("POST", "/v1/subscriptions/"+p(1)+"/seek", body))
+	case "cluster":
+		showCluster()
+	case "drain", "undrain":
+		least(1)
+		fmt.Println(call("POST", "/v1/cluster/nodes/"+p(1)+"/"+a[1], ""))
+	case "rm-node":
+		least(1)
+		fmt.Println(call("DELETE", "/v1/cluster/nodes/"+p(1), ""))
+	default:
+		fmt.Print(usage)
+		os.Exit(2)
+	}
+}

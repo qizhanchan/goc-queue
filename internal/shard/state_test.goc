@@ -1,0 +1,179 @@
+package shard
+
+import (
+	"fmt"
+	"testing"
+
+	"github.com/qizhanchan/goc-queue/internal/model"
+)
+
+func conf(v uint64) model.Config {
+	var c model.Config
+	c.Version = v
+	c.Topics = append(c.Topics, model.Topic{ID: 1, Name: "orders"})
+	c.Subs = append(c.Subs, model.Sub{ID: 1, Name: "a", TopicID: 1, Slot: 0, RetentionMs: 1000})
+	c.Subs = append(c.Subs, model.Sub{ID: 2, Name: "b", TopicID: 1, Slot: 1, RetentionMs: 5000, Filter: `attributes.kind = "x"`})
+	return move c
+}
+
+func pub(tenant, kind, data, dedup string) Pub {
+	var a Vec[model.Attr]
+	if kind != "" {
+		a = append(a, model.Attr{Key: "kind", Value: kind})
+	}
+	return Pub{Topic: 1, Tenant: tenant, Prio: 1, Dedup: dedup, Body: EncodeBody(a[:], []const byte(data))}
+}
+
+func do1(s *State, now int64, f func(b *Vec[byte])) Result {
+	b := Entry(now)
+	f(&b)
+	r := s.Apply(b[:])
+	return r[0]
+}
+
+func TestPublishAckFilterDedup(t *testing.T) {
+	s, err := New(t.TempDir(), 0)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	c := conf(1)
+	_ = do1(&s, 0, func(b *Vec[byte]) { PutConfig(b, &c) })
+	p1, p2 := pub("s1", "x", "one", "d1"), pub("s2", "", "two", "")
+	r1 := do1(&s, 10, func(b *Vec[byte]) { PutPub(b, &p1) })
+	r2 := do1(&s, 10, func(b *Vec[byte]) { PutPub(b, &p2) })
+	again := do1(&s, 20, func(b *Vec[byte]) { PutPub(b, &p1) })
+	if again.Code != Duplicate || again.Seq != r1.Seq {
+		t.Fatalf("dedup: %d %d", again.Code, again.Seq)
+	}
+	if !s.Pending(1, r1.Seq) || !s.Pending(2, r1.Seq) || !s.Pending(1, r2.Seq) || s.Pending(2, r2.Seq) {
+		t.Fatalf("filter")
+	}
+	_ = do1(&s, 30, func(b *Vec[byte]) { PutAck(b, 1, []const uint64{r1.Seq, r2.Seq}) })
+	if len(s.Msgs) != 1 || len(s.Tenants) != 1 {
+		t.Fatalf("%d messages, %d tenants", len(s.Msgs), len(s.Tenants))
+	}
+	_ = do1(&s, 30, func(b *Vec[byte]) { PutAck(b, 2, []const uint64{r1.Seq}) })
+	if len(s.Msgs) != 0 || len(s.Tenants) != 0 || s.Store.Bytes != 0 {
+		t.Fatalf("an idle shard keeps state")
+	}
+	late := do1(&s, 20+DedupWindowMs, func(b *Vec[byte]) { PutPub(b, &p1) })
+	if late.Code != OK {
+		t.Fatalf("dedup id outlived its window")
+	}
+}
+
+func TestSnapshotRestoreDeadSeek(t *testing.T) {
+	dir := t.TempDir()
+	s, err := New(dir, 2000)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	c := conf(1)
+	c.Topics[0].RetainAckedMs = 100000
+	_ = do1(&s, 0, func(b *Vec[byte]) { PutConfig(b, &c) })
+	var seqs Vec[uint64]
+	for i := 0; i < 100; i++ {
+		p := pub(fmt.Sprintf("shop-%d", i%7), "x", fmt.Sprintf("body-%d", i), "")
+		seqs.push(do1(&s, int64(100+i), func(b *Vec[byte]) { PutPub(b, &p) }).Seq)
+	}
+	pol := model.DefaultPolicy()
+	pol.MaxBacklog = 3
+	_ = do1(&s, 300, func(b *Vec[byte]) { PutPolicy(b, "shop-1", &pol) })
+	p := pub("shop-1", "x", "refused", "")
+	if do1(&s, 300, func(b *Vec[byte]) { PutPub(b, &p) }).Code != Backlog {
+		t.Fatalf("backlog limit")
+	}
+	_ = do1(&s, 300, func(b *Vec[byte]) { PutAck(b, 1, seqs[:50]) })
+	_ = do1(&s, 300, func(b *Vec[byte]) { PutDead(b, 1, seqs[60], 5) })
+	_ = do1(&s, 300, func(b *Vec[byte]) { PutFail(b, 1, seqs[61], 2) })
+
+	mark, merr := s.Store.Mark()
+	if merr != nil {
+		t.Fatalf("%v", merr)
+	}
+	snap := s.Encode(&mark)
+	want := s.Digest()
+	_ = do1(&s, 400, func(b *Vec[byte]) { PutPub(b, &p) }) // past the snapshot
+	r, rerr := Restore(snap[:], dir, 2000)
+	if rerr != nil {
+		t.Fatalf("%v", rerr)
+	}
+	if r.Digest() != want {
+		t.Fatalf("restored state differs")
+	}
+	if r.Pending(1, seqs[60]) || !r.Pending(1, seqs[61]) {
+		t.Fatalf("dead letters lost")
+	}
+	if ss := &r.Subs[1]; ss != nil {
+		if ss.Fails[seqs[61]] != 2 {
+			t.Fatalf("attempts lost")
+		}
+	}
+	m := r.Msgs[seqs[99]]
+	body, berr := r.Store.Read(m.Loc)
+	if berr != nil {
+		t.Fatalf("%v", berr)
+	}
+	_, data, ok := DecodeBody(body[:])
+	if !ok || string(data[:]) != "body-99" {
+		t.Fatalf("body %q", string(data[:]))
+	}
+	if n := do1(&r, 500, func(b *Vec[byte]) { PutRedrive(b, 1, "", 0) }).N; n != 1 {
+		t.Fatalf("redrive %d", n)
+	}
+	// Back to the 20th message: acked ones are delivered again.
+	if n := do1(&r, 500, func(b *Vec[byte]) { PutSeek(b, 1, 120, 0) }).N; n != 80 {
+		t.Fatalf("seek gave %d", n)
+	}
+	if r.Pending(1, seqs[19]) || !r.Pending(1, seqs[20]) {
+		t.Fatalf("seek position")
+	}
+	// A snapshot holds what its subscription had not acked.
+	c2 := conf(2)
+	c2.Snapshots = append(c2.Snapshots, model.Snapshot{ID: 9, Name: "keep", TopicID: 1, Slot: 5, SourceSub: 1})
+	_ = do1(&r, 600, func(b *Vec[byte]) { PutConfig(b, &c2) })
+	_ = do1(&r, 600, func(b *Vec[byte]) { PutPurge(b, 1, "", false) })
+	if n := do1(&r, 600, func(b *Vec[byte]) { PutSeek(b, 1, 0, 9) }).N; n != 80 {
+		t.Fatalf("seek to snapshot gave %d", n)
+	}
+	// Retention: subscription 1 keeps 1 s, 2 keeps 5 s, the snapshot stays.
+	_ = do1(&r, 2000, func(b *Vec[byte]) { PutSweep(b) })
+	if r.Pending(1, seqs[99]) || !r.Pending(2, seqs[99]) {
+		t.Fatalf("retention")
+	}
+	c3 := conf(3)
+	c3.Subs.Clear()
+	_ = do1(&r, 3000, func(b *Vec[byte]) { PutConfig(b, &c3) })
+	if len(r.Msgs) != 0 {
+		t.Fatalf("%d messages nobody needs", len(r.Msgs))
+	}
+}
+
+func TestCompactKeepsStragglers(t *testing.T) {
+	s, err := New(t.TempDir(), 4000)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	c := conf(1)
+	_ = do1(&s, 0, func(b *Vec[byte]) { PutConfig(b, &c) })
+	for i := 0; i < 400; i++ {
+		p := pub("t", "", fmt.Sprintf("%0100d", i), "")
+		r := do1(&s, 1, func(b *Vec[byte]) { PutPub(b, &p) })
+		if i%40 != 0 {
+			_ = do1(&s, 1, func(b *Vec[byte]) { PutAck(b, 1, []const uint64{r.Seq}) })
+		}
+	}
+	for s.Compact() {
+	}
+	m, _ := s.Store.Mark()
+	s.Store.Delete(m.Retired[:])
+	if s.Store.Segments() > 2 {
+		t.Fatalf("%d segments for 10 messages", s.Store.Segments())
+	}
+	for seq, x := range s.Msgs {
+		b, rerr := s.Store.Read(x.Loc)
+		if rerr != nil || len(b) != 101 {
+			t.Fatalf("message %d: %v", seq, rerr)
+		}
+	}
+}

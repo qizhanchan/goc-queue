@@ -1,0 +1,201 @@
+package shard
+
+import (
+	"errors"
+	"slices"
+	"sync"
+
+	"github.com/qizhanchan/goc-queue/internal/codec"
+	"github.com/qizhanchan/goc-queue/internal/model"
+	"github.com/qizhanchan/goc-queue/internal/store"
+)
+
+// A shard snapshot is this index; the bodies stay in the segment files it
+// names (and travel as files to a replica that needs them).
+
+const snapVersion = 1
+
+// Encode writes the index as of now. mark is the store's position.
+func (s *const State) Encode(mark *const store.Mark) Vec[byte] {
+	var b Vec[byte]
+	b.push(snapVersion)
+	codec.PutU(&b, uint64(mark.Cur))
+	codec.PutI(&b, mark.Off)
+	codec.PutU(&b, s.Next)
+	codec.PutU(&b, s.low)
+	codec.PutU(&b, s.cursor)
+	model.PutConfig(&b, &s.Cfg)
+
+	// Tenant names once, referred to by number.
+	names := map[string]uint64{}
+	codec.PutU(&b, uint64(len(s.Tenants)))
+	for name, t := range s.Tenants {
+		names[name] = uint64(len(names))
+		codec.PutStr(&b, name)
+		if ref := t.Policy; ref != nil {
+			codec.PutBool(&b, true)
+			model.PutPolicy(&b, ref.Get())
+		} else {
+			codec.PutBool(&b, false)
+		}
+	}
+	codec.PutU(&b, uint64(len(s.Msgs)))
+	for seq, m := range s.Msgs {
+		codec.PutU(&b, seq)
+		codec.PutU(&b, uint64(m.Loc.Seg))
+		codec.PutU(&b, uint64(m.Loc.Off))
+		codec.PutU(&b, uint64(m.Loc.Len))
+		codec.PutU(&b, uint64(m.Topic))
+		b.push(m.Prio)
+		codec.PutU(&b, m.Pend)
+		codec.PutI(&b, m.Pub)
+		codec.PutI(&b, m.Due)
+		codec.PutU(&b, names[m.Tenant])
+		codec.PutStr(&b, m.Key)
+	}
+	codec.PutU(&b, uint64(len(s.Subs)))
+	for id, ss := range s.Subs {
+		codec.PutU(&b, uint64(id))
+		codec.PutU(&b, uint64(len(ss.Fails)))
+		for seq, n := range ss.Fails {
+			codec.PutU(&b, seq)
+			codec.PutU(&b, uint64(n))
+		}
+		codec.PutU(&b, uint64(len(ss.Dead)))
+		for seq, x := range ss.Dead {
+			codec.PutU(&b, seq)
+			codec.PutU(&b, uint64(x.Attempts))
+			codec.PutI(&b, x.At)
+		}
+	}
+	codec.PutU(&b, uint64(len(s.dedupQ)-s.dedupHead))
+	for i := s.dedupHead; i < len(s.dedupQ); i++ {
+		it := &s.dedupQ[i]
+		codec.PutStr(&b, it.key)
+		codec.PutI(&b, it.at)
+		codec.PutU(&b, s.dedup[it.key])
+	}
+	return move b
+}
+
+var errSnapshot = errors.New("shard: damaged snapshot")
+
+// Restore opens the state a snapshot describes, over the segments in dir.
+func Restore(data []const byte, dir string, segBytes int64) (State, error) {
+	d := codec.NewDec(data)
+	if d.B() != snapVersion {
+		return _, errSnapshot
+	}
+	cur := uint32(d.U())
+	off := d.I()
+	if d.Bad() {
+		return _, errSnapshot
+	}
+	st, err := store.Open(dir, segBytes, cur, off)
+	if err != nil {
+		return _, err
+	}
+	s := State{Store: move st}
+	s.Next = d.U()
+	s.low = d.U()
+	s.cursor = d.U()
+	s.Cfg = model.GetConfig(&d)
+	s.index()
+	var names Vec[string]
+	n := d.Count()
+	for i := 0; i < n && !d.Bad(); i++ {
+		name := d.Str()
+		names = append(names, name)
+		t := Tenant{Name: name}
+		if d.Bool() {
+			t.Policy = sync.NewRef(model.GetPolicy(&d))
+		}
+		s.Tenants[name] = t
+	}
+	n = d.Count()
+	for i := 0; i < n && !d.Bad(); i++ {
+		seq := d.U()
+		seg := uint32(d.U())
+		loff := uint32(d.U())
+		loc := store.Loc{Seg: seg, Off: loff, Len: uint32(d.U())}
+		topic := uint32(d.U())
+		prio := d.B()
+		pend := d.U()
+		pub := d.I()
+		due := d.I()
+		ti := d.U()
+		key := d.Str()
+		if d.Bad() || ti >= uint64(len(names)) || !s.Store.Adopt(loc) {
+			return _, errSnapshot
+		}
+		tenant := names[ti]
+		s.Msgs[seq] = Msg{Loc: loc, Topic: topic, Prio: prio, Pend: pend, Pub: pub, Due: due, Tenant: tenant, Key: key}
+		if t := &s.Tenants[tenant]; t != nil {
+			t.Msgs++
+		}
+	}
+	n = d.Count()
+	for i := 0; i < n && !d.Bad(); i++ {
+		id := uint32(d.U())
+		fails := map[uint64]uint32{}
+		k := d.Count()
+		for j := 0; j < k && !d.Bad(); j++ {
+			seq := d.U()
+			fails[seq] = uint32(d.U())
+		}
+		dead := map[uint64]DeadInfo{}
+		k = d.Count()
+		for j := 0; j < k && !d.Bad(); j++ {
+			seq := d.U()
+			att := uint32(d.U())
+			dead[seq] = DeadInfo{Attempts: att, At: d.I()}
+		}
+		if ss := &s.Subs[id]; ss != nil {
+			ss.Fails = move fails
+			ss.Dead = move dead
+		}
+	}
+	n = d.Count()
+	for i := 0; i < n && !d.Bad(); i++ {
+		key := d.Str()
+		at := d.I()
+		s.dedup[key] = d.U()
+		s.dedupQ = append(s.dedupQ, dedupItem{key: key, at: at})
+	}
+	if !d.Done() {
+		return _, errSnapshot
+	}
+	s.Store.Sweep()
+	return move s, nil
+}
+
+// Digest is a hash of the replicated state (not of body locations): equal
+// on replicas that applied the same entries.
+func (s *const State) Digest() uint64 {
+	var seqs Vec[uint64]
+	for seq, _ := range s.Msgs {
+		seqs = append(seqs, seq)
+	}
+	slices.Sort(seqs[:])
+	var b Vec[byte]
+	codec.PutU(&b, s.Next)
+	codec.PutU(&b, s.Cfg.Version)
+	codec.PutU(&b, uint64(len(s.Tenants)))
+	for _, seq := range seqs {
+		if m := &s.Msgs[seq]; m != nil {
+			codec.PutU(&b, seq)
+			codec.PutU(&b, m.Pend)
+			codec.PutI(&b, m.Pub)
+			codec.PutI(&b, m.Due)
+			codec.PutStr(&b, m.Tenant)
+			codec.PutStr(&b, m.Key)
+		}
+	}
+	for i := 0; i < len(s.Cfg.Subs); i++ {
+		if ss := &s.Subs[s.Cfg.Subs[i].ID]; ss != nil {
+			codec.PutU(&b, uint64(len(ss.Fails)))
+			codec.PutU(&b, uint64(len(ss.Dead)))
+		}
+	}
+	return model.Hash(string(move b))
+}

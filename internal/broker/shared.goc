@@ -1,0 +1,318 @@
+package broker
+
+import (
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/qizhanchan/goc-queue/internal/meta"
+	"github.com/qizhanchan/goc-queue/internal/model"
+)
+
+func nowMs() int64 { return time.Now().UnixMilli() }
+
+// LeaderInfo is who serves a group, as this node last heard.
+type LeaderInfo struct {
+	Node string
+	Term uint64
+	Cfg  uint64 // the configuration version the shard has applied
+}
+
+type directory struct {
+	leaders map[uint64]LeaderInfo
+	seen    map[string]int64 // node -> when it was last heard from (ms)
+	since   map[string]int64 // node -> when it was first heard from without a gap
+	addrs   map[string]string
+	cut     map[string]bool // nodes tests cut this one off from
+}
+
+// Counters are process-wide totals for /metrics.
+type Counters struct {
+	Published  sync.Ref[atomic.Uint64]
+	Delivered  sync.Ref[atomic.Uint64]
+	Acked      sync.Ref[atomic.Uint64]
+	Nacked     sync.Ref[atomic.Uint64]
+	Expired    sync.Ref[atomic.Uint64]
+	Dead       sync.Ref[atomic.Uint64]
+	Refused    sync.Ref[atomic.Uint64]
+	Syncs      sync.Ref[atomic.Uint64]
+	WalBytes   sync.Ref[atomic.Uint64]
+	Snapshots  sync.Ref[atomic.Uint64]
+	Pushed     sync.Ref[atomic.Uint64]
+	PushFailed sync.Ref[atomic.Uint64]
+	// Wait counts first deliveries by how long after publishing they came.
+	Wait sync.Ref[waits]
+}
+
+// WaitBounds are the buckets' upper bounds (ms); one more has the rest.
+var WaitBounds = [11]int64{1, 2, 5, 10, 25, 50, 100, 500, 1000, 5000, 30000}
+
+type waits struct {
+	n   [12]atomic.Uint64
+	sum atomic.Uint64
+}
+
+func (c *const Counters) waited(ms int64) {
+	i := 0
+	for i < len(WaitBounds) && ms > WaitBounds[i] {
+		i++
+	}
+	w := c.Wait.Get()
+	_ = w.n[i].Add(1)
+	_ = w.sum.Add(uint64(max(ms, 0)))
+}
+
+// Waits returns the histogram's counts and its sum (ms).
+func (c *const Counters) Waits() ([12]uint64, uint64) {
+	var out [12]uint64
+	w := c.Wait.Get()
+	for i := 0; i < 12; i++ {
+		out[i] = w.n[i].Load()
+	}
+	return out, w.sum.Load()
+}
+
+func counter() sync.Ref[atomic.Uint64] {
+	var z atomic.Uint64
+	return sync.NewRef(move z)
+}
+
+func newWaits() sync.Ref[waits] {
+	var w waits
+	return sync.NewRef(move w)
+}
+
+func newCounters() Counters {
+	return Counters{Published: counter(), Delivered: counter(), Acked: counter(), Nacked: counter(), Expired: counter(), Dead: counter(),
+		Refused: counter(), Syncs: counter(), WalBytes: counter(), Snapshots: counter(), Pushed: counter(), PushFailed: counter(), Wait: newWaits()}
+}
+
+// GroupStat is what a worker reports about a group it runs.
+type GroupStat struct {
+	Shard    uint64 `json:"shard"`
+	Leader   string `json:"leader"`
+	Term     uint64 `json:"term"`
+	Applied  uint64 `json:"applied"`
+	Messages int    `json:"messages"`
+	Tenants  int    `json:"tenants"`
+	Bytes    int64  `json:"bytes"`
+	Queued   int    `json:"queued"`
+	Inflight int    `json:"inflight"`
+	Voters   int    `json:"voters"`
+}
+
+// SubTotals is one subscription on one shard, for /metrics.
+type SubTotals struct {
+	Sub      uint32
+	Queued   int
+	Inflight int
+	Tenants  int
+	Dead     int
+}
+
+// SubTotals sums up the subscriptions over the shards this node leads.
+func (s *const Shared) SubTotals() map[uint32]SubTotals {
+	out := map[uint32]SubTotals{}
+	s.subs.With(func(m *map[uint64]Vec[SubTotals]) {
+		for _, v := range *m {
+			for _, x := range v {
+				t := out[x.Sub]
+				t.Sub = x.Sub
+				t.Queued += x.Queued
+				t.Inflight += x.Inflight
+				t.Tenants += x.Tenants
+				t.Dead += x.Dead
+				out[x.Sub] = t
+			}
+		}
+	})
+	return move out
+}
+
+// Shared is what the threads of a node have in common: a handle, copies
+// refer to the same node.
+type Shared struct {
+	Self  string
+	Meta  sync.Mutex[meta.State]
+	Hub   Hub
+	Count Counters
+	dir   sync.Mutex[directory]
+	stats sync.Mutex[map[uint64]GroupStat]
+	subs  sync.Mutex[map[uint64]Vec[SubTotals]] // by shard, those led here
+	// stopping is set once the node is on its way down.
+	stopping sync.Ref[atomic.Bool]
+}
+
+func newShared(self string) Shared {
+	var no atomic.Bool
+	return Shared{Self: self, Meta: sync.NewMutex[meta.State](meta.State{}), Hub: newHub(), Count: newCounters(),
+		dir: sync.NewMutex[directory](directory{}), stats: sync.NewMutex[map[uint64]GroupStat](map[uint64]GroupStat{}),
+		subs: sync.NewMutex[map[uint64]Vec[SubTotals]](map[uint64]Vec[SubTotals]{}), stopping: sync.NewRef(move no)}
+}
+
+func (s *const Shared) Leader(group uint64) LeaderInfo {
+	var l LeaderInfo
+	s.dir.With(func(d *directory) { l = d.leaders[group] })
+	return l
+}
+
+func (s *const Shared) setLeader(group uint64, l LeaderInfo) {
+	s.dir.With(func(d *directory) {
+		if l.Term >= d.leaders[group].Term {
+			d.leaders[group] = l
+		}
+	})
+}
+
+// dropLeader forgets a leader found not to lead any more.
+func (s *const Shared) dropLeader(group uint64, node string) {
+	s.dir.With(func(d *directory) {
+		if x := &d.leaders[group]; x != nil {
+			if x.Node == node {
+				x.Node = ""
+			}
+		}
+	})
+}
+
+func (s *const Shared) heard(node string) {
+	now := nowMs()
+	s.dir.With(func(d *directory) {
+		if now-d.seen[node] > aliveMs {
+			d.since[node] = now
+		}
+		d.seen[node] = now
+	})
+}
+
+const aliveMs = int64(2000)
+
+// Alive reports whether a node was heard from lately.
+func (s *const Shared) Alive(node string) bool { return s.aliveFor(node) >= 0 }
+
+// aliveFor is how long a node has been up without a gap, -1 when it is down.
+func (s *const Shared) aliveFor(node string) int64 {
+	if node == s.Self {
+		return 1 << 40
+	}
+	now := nowMs()
+	out := int64(-1)
+	s.dir.With(func(d *directory) {
+		if now-d.seen[node] <= aliveMs {
+			out = now - d.since[node]
+		}
+	})
+	return out
+}
+
+func (s *const Shared) addr(node string) string {
+	a := ""
+	s.dir.With(func(d *directory) {
+		if len(d.cut) == 0 || !d.cut[node] {
+			a = d.addrs[node]
+		}
+	})
+	return a
+}
+
+// Cut stops (or resumes) all traffic with a node: a network partition, for
+// tests.
+func (s *const Shared) Cut(node string, on bool) {
+	s.dir.With(func(d *directory) {
+		if on {
+			d.cut[node] = true
+		} else {
+			delete(d.cut, node)
+		}
+	})
+}
+
+func (s *const Shared) isCut(node string) bool {
+	c := false
+	s.dir.With(func(d *directory) { c = len(d.cut) > 0 && d.cut[node] })
+	return c
+}
+
+func (s *const Shared) setAddr(node, addr string) {
+	s.dir.With(func(d *directory) { d.addrs[node] = addr })
+}
+
+// learn copies the nodes' addresses out of the meta state.
+func (s *const Shared) learn() {
+	var ns Vec[meta.Node]
+	s.Meta.With(func(m *meta.State) { ns = append(ns, m.Nodes[:]...) })
+	for _, n := range ns {
+		if n.ID != s.Self {
+			s.setAddr(n.ID, n.RPC)
+		}
+	}
+}
+
+func (s *const Shared) Shards() int {
+	n := 0
+	s.Meta.With(func(m *meta.State) { n = m.Shards })
+	return n
+}
+
+// Config returns a copy of the queue configuration.
+func (s *const Shared) Config() model.Config {
+	var c model.Config
+	s.Meta.With(func(m *meta.State) { c = m.Cfg.Clone() })
+	return move c
+}
+
+func (s *const Shared) CfgVersion() uint64 {
+	v := uint64(0)
+	s.Meta.With(func(m *meta.State) { v = m.Cfg.Version })
+	return v
+}
+
+// CfgReached is the lowest configuration version any shard's leader has
+// applied, 0 while a shard has no leader.
+func (s *const Shared) CfgReached() uint64 {
+	n := s.Shards()
+	low := ^uint64(0)
+	s.dir.With(func(d *directory) {
+		for g := uint64(1); g <= uint64(n); g++ {
+			l := d.leaders[g]
+			if l.Node == "" {
+				low = 0
+			} else if l.Cfg < low {
+				low = l.Cfg
+			}
+		}
+	})
+	if n == 0 {
+		return 0
+	}
+	return low
+}
+
+func (s *const Shared) Stats() Vec[GroupStat] {
+	var out Vec[GroupStat]
+	n := uint64(s.Shards())
+	s.stats.With(func(m *map[uint64]GroupStat) {
+		for g := uint64(0); g <= n; g++ {
+			if x := &(*m)[g]; x != nil {
+				out = append(out, *x)
+			}
+		}
+	})
+	return move out
+}
+
+func (s *const Shared) Stopping() bool { return s.stopping.Get().Load() }
+
+// Ready reports whether every group has a leader this node knows of.
+func (s *const Shared) Ready() bool {
+	n := s.Shards()
+	ok := n > 0
+	s.dir.With(func(d *directory) {
+		for g := uint64(0); g <= uint64(n); g++ {
+			if d.leaders[g].Node == "" {
+				ok = false
+			}
+		}
+	})
+	return ok
+}

@@ -1,0 +1,181 @@
+package shard
+
+import (
+	"github.com/qizhanchan/goc-queue/internal/codec"
+	"github.com/qizhanchan/goc-queue/internal/model"
+)
+
+// A raft entry of a shard is the leader's clock (ms) and a list of
+// operations. Everything a replica needs to apply them is in the entry: no
+// clock or random number is read while applying.
+
+const (
+	opPublish = 1
+	opAck     = 2
+	opFail    = 3
+	opDead    = 4
+	opConfig  = 5
+	opPolicy  = 6
+	opRedrive = 7
+	opPurge   = 8
+	opSeek    = 9
+	opSweep   = 10
+)
+
+// Result codes.
+const (
+	OK        = uint8(0)
+	Duplicate = uint8(1) // the dedup id was seen: Seq is the first message's
+	NoTopic   = uint8(2)
+	NoSub     = uint8(3)
+	Backlog   = uint8(4) // the tenant is at its backlog limit
+	NoSnap    = uint8(5)
+	Broken    = uint8(6)
+)
+
+// Result answers one operation.
+type Result struct {
+	Code uint8
+	Seq  uint64
+	N    int
+}
+
+// Entry starts an entry's data.
+func Entry(now int64) Vec[byte] {
+	var b Vec[byte]
+	codec.PutI(&b, now)
+	return move b
+}
+
+// Pub is one message to publish. Body is EncodeBody's.
+type Pub struct {
+	Topic  uint32
+	Tenant string
+	Key    string
+	Prio   uint8
+	Due    int64 // deliver at (ms), 0 = at once
+	Dedup  string
+	Body   Vec[byte]
+}
+
+func PutPub(b *Vec[byte], p *const Pub) {
+	b.push(opPublish)
+	codec.PutU(b, uint64(p.Topic))
+	codec.PutStr(b, p.Tenant)
+	codec.PutStr(b, p.Key)
+	b.push(p.Prio)
+	codec.PutI(b, p.Due)
+	codec.PutStr(b, p.Dedup)
+	codec.PutBytes(b, p.Body[:])
+}
+
+func GetPub(d *codec.Dec) Pub {
+	t := uint32(d.U())
+	tenant := d.Str()
+	key := d.Str()
+	prio := d.B()
+	due := d.I()
+	dedup := d.Str()
+	return Pub{Topic: t, Tenant: tenant, Key: key, Prio: prio, Due: due, Dedup: dedup, Body: d.Bytes()}
+}
+
+func PutAck(b *Vec[byte], sub uint32, seqs []const uint64) {
+	b.push(opAck)
+	codec.PutU(b, uint64(sub))
+	codec.PutU(b, uint64(len(seqs)))
+	for _, s := range seqs {
+		codec.PutU(b, s)
+	}
+}
+
+// PutFail records how often a message has failed, so the count survives a
+// change of leader.
+func PutFail(b *Vec[byte], sub uint32, seq uint64, attempts uint32) {
+	b.push(opFail)
+	codec.PutU(b, uint64(sub))
+	codec.PutU(b, seq)
+	codec.PutU(b, uint64(attempts))
+}
+
+// PutDead moves a message to the subscription's dead letters.
+func PutDead(b *Vec[byte], sub uint32, seq uint64, attempts uint32) {
+	b.push(opDead)
+	codec.PutU(b, uint64(sub))
+	codec.PutU(b, seq)
+	codec.PutU(b, uint64(attempts))
+}
+
+func PutConfig(b *Vec[byte], c *const model.Config) {
+	b.push(opConfig)
+	model.PutConfig(b, c)
+}
+
+func PutPolicy(b *Vec[byte], tenant string, p *const model.Policy) {
+	b.push(opPolicy)
+	codec.PutStr(b, tenant)
+	model.PutPolicy(b, p)
+}
+
+// PutRedrive puts dead letters back in the queue: of one tenant, or of all
+// when tenant is "".
+func PutRedrive(b *Vec[byte], sub uint32, tenant string, limit int) {
+	b.push(opRedrive)
+	codec.PutU(b, uint64(sub))
+	codec.PutStr(b, tenant)
+	codec.PutU(b, uint64(limit))
+}
+
+// PutPurge drops a subscription's messages of a tenant ("" = all); only
+// the dead letters when deadOnly.
+func PutPurge(b *Vec[byte], sub uint32, tenant string, deadOnly bool) {
+	b.push(opPurge)
+	codec.PutU(b, uint64(sub))
+	codec.PutStr(b, tenant)
+	codec.PutBool(b, deadOnly)
+}
+
+// PutSeek moves a subscription to a snapshot, or to a time when snap is 0:
+// messages published before it count as acked, later ones as not.
+func PutSeek(b *Vec[byte], sub uint32, at int64, snap uint32) {
+	b.push(opSeek)
+	codec.PutU(b, uint64(sub))
+	codec.PutI(b, at)
+	codec.PutU(b, uint64(snap))
+}
+
+// PutSweep expires what is past its retention.
+func PutSweep(b *Vec[byte]) { b.push(opSweep) }
+
+// EncodeBody packs what the store keeps of a message.
+func EncodeBody(attrs []const model.Attr, data []const byte) Vec[byte] {
+	var b Vec[byte]
+	codec.PutU(&b, uint64(len(attrs)))
+	for i := 0; i < len(attrs); i++ {
+		codec.PutStr(&b, attrs[i].Key)
+		codec.PutStr(&b, attrs[i].Value)
+	}
+	b = append(b, data...)
+	return move b
+}
+
+func bodyAttrs(d *codec.Dec) Vec[model.Attr] {
+	var out Vec[model.Attr]
+	n := d.Count()
+	for i := 0; i < n && !d.Bad(); i++ {
+		k := d.Str()
+		out = append(out, model.Attr{Key: k, Value: d.Str()})
+	}
+	return move out
+}
+
+// DecodeBody is EncodeBody's inverse; false for damaged bytes.
+func DecodeBody(b []const byte) (Vec[model.Attr], Vec[byte], bool) {
+	d := codec.NewDec(b)
+	attrs := bodyAttrs(&d)
+	var data Vec[byte]
+	if d.Bad() {
+		return move attrs, move data, false
+	}
+	data = append(data, b[d.Off():]...)
+	return move attrs, move data, true
+}

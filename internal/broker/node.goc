@@ -1,0 +1,352 @@
+package broker
+
+import (
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"queue"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"thread"
+	"time"
+
+	"exec"
+
+	"github.com/qizhanchan/goc-leap/open-pkg/raft"
+
+	"github.com/qizhanchan/goc-queue/internal/meta"
+	"github.com/qizhanchan/goc-queue/internal/shard"
+	"github.com/qizhanchan/goc-queue/internal/wal"
+)
+
+// Node is a running member of a cluster (possibly of one).
+type Node struct {
+	Sh      Shared
+	Net     Net
+	inbox   Vec[queue.Queue[Event]]
+	threads Vec[thread.Handle]
+}
+
+// Start opens the data directory and joins (or founds) the cluster.
+func Start(opt *const Options) (Node, error) {
+	if opt.ID == "" || opt.Dir == "" {
+		return _, errors.New("a node needs an id and a data directory")
+	}
+	if err := os.MkdirAll(filepath.Join(opt.Dir, "groups"), 0o755); err != nil {
+		return _, err
+	}
+	workers, err := identify(opt)
+	if err != nil {
+		return _, err
+	}
+	fresh := workers == 0
+	if fresh {
+		workers = opt.Workers
+		if workers <= 0 {
+			workers = max(1, min(4, thread.NumCPU()/2))
+		}
+	}
+	tmp := filepath.Join(opt.Dir, "tmp")
+	if terr := clearTmp(tmp); terr != nil {
+		return _, terr
+	}
+	if fresh && opt.Join == "" {
+		if _, serr := os.Stat(filepath.Join(groupDir(opt.Dir, metaGroup), "snap")); serr != nil {
+			if gerr := found(opt); gerr != nil {
+				return _, gerr
+			}
+		}
+		if werr := writeIdentity(opt.Dir, opt.ID, workers); werr != nil {
+			return _, werr
+		}
+	}
+	sh := newShared(opt.ID)
+	var boxes inboxes
+	var inbox Vec[queue.Queue[Event]]
+	for i := 0; i < workers; i++ {
+		q := queue.New[Event](inboxSize)
+		boxes.q = append(boxes.q, q)
+		inbox = append(inbox, q)
+	}
+	net, nerr := startNet(&sh, opt.Bind, opt.Advertise, opt.Token, tmp, sync.NewRef(move boxes))
+	if nerr != nil {
+		return _, nerr
+	}
+	// The groups on disk: the meta group first, it says who is where.
+	var ids Vec[uint64]
+	ents, derr := os.ReadDir(filepath.Join(opt.Dir, "groups"))
+	if derr != nil {
+		return _, derr
+	}
+	for _, e := range ents {
+		if g, perr := strconv.ParseUint(e.Name(), 10, 64); perr == nil {
+			ids = append(ids, g)
+		}
+	}
+	slices.Sort(ids[:])
+	var threads Vec[thread.Handle]
+	for i := 0; i < workers; i++ {
+		w, logs, werr := newWorker(i, opt, workers, &sh, &net, inbox[i])
+		if werr != nil {
+			return _, werr
+		}
+		for _, g := range ids {
+			if int(g%uint64(workers)) != i {
+				continue
+			}
+			if oerr := w.open(g, logs.Take(g)); oerr != nil {
+				return _, fmt.Errorf("group %d: %w", g, oerr)
+			}
+		}
+		threads = append(threads, thread.SpawnWith(move w, func(move x Worker) { x.run() }))
+	}
+	n := Node{Sh: sh, Net: net, inbox: move inbox, threads: move threads}
+	n.announce(opt)
+	return move n, nil
+}
+
+// identify checks that the directory is this node's and returns the number
+// of workers it was made with (a group's log lives in its worker's files),
+// 0 for a new directory.
+func identify(opt *const Options) (int, error) {
+	path := filepath.Join(opt.Dir, "identity")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	id, count, _ := strings.Cut(strings.TrimSpace(string(data[:])), "\n")
+	n, nerr := strconv.Atoi(count)
+	if nerr != nil || n < 1 {
+		return 0, fmt.Errorf("damaged %s", path)
+	}
+	if id != opt.ID {
+		return 0, fmt.Errorf("%s belongs to node %s", opt.Dir, id)
+	}
+	if opt.Workers > 0 && opt.Workers != n {
+		return 0, fmt.Errorf("%s was made with %d workers", opt.Dir, n)
+	}
+	return n, nil
+}
+
+func writeIdentity(dir, id string, workers int) error {
+	return wal.WriteFileAtomic(filepath.Join(dir, "identity"), []const byte(id+"\n"+strconv.Itoa(workers)+"\n"))
+}
+
+// found writes the state every founding node starts from. All of them
+// compute the same one from the same arguments, so they agree without
+// having talked.
+func found(opt *const Options) error {
+	if len(opt.Peers) == 0 {
+		return errors.New("a new node needs the founding nodes, or a node to join")
+	}
+	shards := opt.Shards
+	if shards <= 0 {
+		shards = 64
+	}
+	if shards > 4096 {
+		return errors.New("at most 4096 shards")
+	}
+	rf := opt.Replicas
+	if rf <= 0 {
+		rf = 3
+	}
+	st := meta.Genesis(opt.Peers[:], shards, rf)
+	if st.Node(opt.ID) == nil {
+		return fmt.Errorf("node %s is not among the founding nodes", opt.ID)
+	}
+	var mc raft.Configuration
+	voters := st.Voters()
+	for _, n := range st.Nodes {
+		suf := raft.Nonvoter
+		if slices.Contains(voters[:], n.ID) {
+			suf = raft.Voter
+		}
+		mc.Servers = append(mc.Servers, raft.Server{Suffrage: suf, ID: raft.ServerID(n.ID), Address: raft.ServerAddress(n.RPC)})
+	}
+	blob := st.Snapshot()
+	if err := genesis(opt.Dir, metaGroup, move mc, blob[:]); err != nil {
+		return err
+	}
+	for i := 0; i < shards; i++ {
+		if !slices.Contains(st.Place[i][:], opt.ID) {
+			continue
+		}
+		var c raft.Configuration
+		for _, id := range st.Place[i] {
+			n := st.Node(id) ?? panic("genesis")
+			c.Servers = append(c.Servers, raft.Server{Suffrage: raft.Voter, ID: raft.ServerID(id), Address: raft.ServerAddress(n.RPC)})
+		}
+		g := uint64(i + 1)
+		dir := groupDir(opt.Dir, g)
+		s, err := shard.New(dataDir(dir, 1), opt.SegmentBytes)
+		if err != nil {
+			return err
+		}
+		mark, merr := s.Store.Mark()
+		if merr != nil {
+			return merr
+		}
+		b := s.Encode(&mark)
+		if gerr := genesis(opt.Dir, g, move c, b[:]); gerr != nil {
+			return gerr
+		}
+	}
+	return nil
+}
+
+func genesis(dir string, g uint64, move c raft.Configuration, blob []const byte) error {
+	d := groupDir(dir, g)
+	if err := os.MkdirAll(d, 0o755); err != nil {
+		return err
+	}
+	m := raft.SnapshotMeta{Index: 1, Term: 1, Configuration: move c, ConfigurationIndex: 1}
+	data := encodeSnap(&m, 1, blob)
+	return wal.WriteFileAtomic(filepath.Join(d, "snap"), data[:])
+}
+
+// announce keeps telling the meta group this node's addresses until its own
+// copy of the cluster's state shows them.
+func (n *const Node) announce(opt *const Options) {
+	sh, net := n.Sh, n.Net
+	id, http, join, dir := opt.ID, opt.HTTP, opt.Join, opt.Dir
+	workers := len(n.inbox)
+	h := thread.Spawn(Box(move func() {
+		ask := join
+		marked := false
+		for !sh.Stopping() {
+			ok, known := false, false
+			sh.Meta.With(func(m *meta.State) {
+				known = len(m.Nodes) > 0
+				if x := m.Node(id); x != nil {
+					ok = x.RPC == net.addr && x.HTTP == http
+				}
+			})
+			if known && !marked {
+				// Only now is the directory a member's: a join that never
+				// got through can be tried again from scratch.
+				_ = writeIdentity(dir, id, workers)
+				marked = true
+			}
+			if ok {
+				return
+			}
+			rt, err := exec.New()
+			if err != nil {
+				time.Sleep(time.Second)
+				continue
+			}
+			cmd := meta.Cmd.AddNode(meta.Node{ID: id, RPC: net.addr, HTTP: http})
+			c := newCall(&rt, 1)
+			r := Req.Ops{Meta: true, Data: meta.Encode(&cmd)}
+			if known {
+				net.Ask(metaGroup, move r, c, 0)
+			} else {
+				sh.setAddr("(join)", ask)
+				net.askNode("(join)", metaGroup, move r, c, 0)
+			}
+			next := waitHint(&rt, c)
+			rt.Close()
+			if !known {
+				if next != "" {
+					ask = next
+				} else {
+					ask = join
+				}
+			}
+			time.Sleep(300 * time.Millisecond)
+		}
+	}))
+	h.Detach()
+}
+
+// waitHint waits for one answer on a loop of its own and returns the address
+// it points to when the node asked was not the leader.
+func waitHint(rt *const exec.Rt, c Call) string {
+	out := sync.NewMutex[string]("")
+	put := out
+	r := *rt
+	_ = rt.Block(move async func() {
+		rs := await c.wait(r, 3*time.Second)
+		if len(rs) == 1 && rs[0].Code == CodeNotLeader {
+			a := rs[0].Err
+			put.With(func(s *string) { *s = a })
+		}
+	})
+	return out.Get()
+}
+
+// Leads is how many groups this node leads.
+func (n *const Node) Leads() int {
+	k := 0
+	self := n.Sh.Self
+	n.Sh.dir.With(func(d *directory) {
+		for _, l := range d.leaders {
+			if l.Node == self {
+				k++
+			}
+		}
+	})
+	return k
+}
+
+// View is another handle on a running node, for a second thread; stopping
+// the node remains the first one's business.
+func (n *const Node) View() Node {
+	var in Vec[queue.Queue[Event]]
+	in = append(in, n.inbox[:]...)
+	return Node{Sh: n.Sh, Net: n.Net, inbox: move in}
+}
+
+// HandOff marks the node as stopping and gives its leaderships to other
+// nodes, waiting up to five seconds for them to take over.
+func (n *const Node) HandOff() {
+	n.Sh.stopping.Get().Store(true)
+	others := 0
+	self := n.Sh.Self
+	n.Sh.Meta.With(func(m *meta.State) {
+		for _, x := range m.Nodes {
+			if x.ID != self && n.Sh.Alive(x.ID) {
+				others++
+			}
+		}
+	})
+	for k := 0; others > 0 && k < 25 && n.Leads() > 0; k++ {
+		for i := 0; i < len(n.inbox); i++ {
+			_ = n.inbox[i].TrySend(Event.Evacuate)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// Shutdown hands leadership to other nodes, so clients see no gap, and
+// stops the node.
+func (n *Node) Shutdown() {
+	n.HandOff()
+	n.Kill()
+}
+
+// Kill stops the node as a crash would, except that threads end.
+func (n *Node) Kill() {
+	n.Sh.stopping.Get().Store(true)
+	for i := 0; i < len(n.inbox); i++ {
+		n.inbox[i].Send(Event.Stop)
+	}
+	for i := 0; i < len(n.threads); i++ {
+		n.threads[i].Join()
+	}
+	n.Net.stop()
+}
+
+// RandomID makes a node id.
+func RandomID() string {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("n-%x", b[:])
+}

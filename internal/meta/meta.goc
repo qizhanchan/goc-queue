@@ -1,0 +1,570 @@
+// Package meta is the replicated state of the meta group: the nodes, where
+// each shard's replicas belong, and the queue configuration. Every node is a
+// member of the group (at most MaxVoters vote), so each has a copy to read.
+package meta
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+
+	"github.com/qizhanchan/goc-queue/internal/codec"
+	"github.com/qizhanchan/goc-queue/internal/model"
+)
+
+const MaxVoters = 5
+
+type Node struct {
+	ID       string `json:"id"`
+	RPC      string `json:"rpc"`
+	HTTP     string `json:"http"`
+	Num      uint32 `json:"num"`
+	Draining bool   `json:"draining"`
+}
+
+type State struct {
+	Shards  int
+	Replica int // copies of each shard
+	Nodes   Vec[Node]
+	NextNum uint32
+	NextID  uint32
+	// Place[s] lists the nodes that should hold shard s; the first is the
+	// preferred leader.
+	Place Vec[Vec[string]]
+	Cfg   model.Config
+}
+
+// Genesis is the state every founding node starts from; they must all be
+// given the same arguments.
+func Genesis(nodes0 []const Node, shards, replicas int) State {
+	var s State
+	s.Shards = shards
+	s.Replica = replicas
+	s.NextID = 1
+	s.Nodes = append(s.Nodes, nodes0...)
+	slices.SortFunc(s.Nodes[:], func(a, b Node) int {
+		if a.ID < b.ID {
+			return -1
+		}
+		if a.ID > b.ID {
+			return 1
+		}
+		return 0
+	})
+	for i := 0; i < len(s.Nodes); i++ {
+		s.NextNum++
+		s.Nodes[i].Num = s.NextNum
+	}
+	for i := 0; i < shards; i++ {
+		s.Place = append(s.Place, Vec[string]{})
+	}
+	s.balance()
+	return move s
+}
+
+// ---- commands ----
+
+const (
+	opTopic      = 1
+	opDropTopic  = 2
+	opSub        = 3
+	opDropSub    = 4
+	opSnap       = 5
+	opDropSnap   = 6
+	opSplit      = 7
+	opAddNode    = 8
+	opDropNode   = 9
+	opDrainNode  = 10
+)
+
+type Cmd enum {
+	PutTopic  model.Topic
+	DropTopic string
+	PutSub    model.Sub
+	DropSub   string
+	PutSnap   struct{ Name, Sub string; ExpiresMs int64 }
+	DropSnap  string
+	Split     model.Split
+	AddNode   Node
+	DropNode  string
+	Drain     struct{ ID string; On bool }
+}
+
+func Encode(c *const Cmd) Vec[byte] {
+	var b Vec[byte]
+	switch x := c.(type) {
+	case Cmd.PutTopic:
+		b.push(opTopic)
+		codec.PutStr(&b, x.Name)
+		codec.PutI(&b, x.RetainAckedMs)
+	case Cmd.DropTopic:
+		b.push(opDropTopic)
+		codec.PutStr(&b, *x)
+	case Cmd.PutSub:
+		b.push(opSub)
+		var one model.Config
+		one.Subs = append(one.Subs, *x)
+		model.PutConfig(&b, &one)
+	case Cmd.DropSub:
+		b.push(opDropSub)
+		codec.PutStr(&b, *x)
+	case Cmd.PutSnap:
+		b.push(opSnap)
+		codec.PutStr(&b, x.Name)
+		codec.PutStr(&b, x.Sub)
+		codec.PutI(&b, x.ExpiresMs)
+	case Cmd.DropSnap:
+		b.push(opDropSnap)
+		codec.PutStr(&b, *x)
+	case Cmd.Split:
+		b.push(opSplit)
+		codec.PutStr(&b, x.Tenant)
+		codec.PutU(&b, uint64(x.Ways))
+	case Cmd.AddNode:
+		b.push(opAddNode)
+		codec.PutStr(&b, x.ID)
+		codec.PutStr(&b, x.RPC)
+		codec.PutStr(&b, x.HTTP)
+	case Cmd.DropNode:
+		b.push(opDropNode)
+		codec.PutStr(&b, *x)
+	case Cmd.Drain:
+		b.push(opDrainNode)
+		codec.PutStr(&b, x.ID)
+		codec.PutBool(&b, x.On)
+	}
+	return move b
+}
+
+// Apply applies a command. The error is the answer to whoever proposed it.
+func (s *State) Apply(data []const byte) error {
+	d := codec.NewDec(data)
+	op := d.B()
+	var err error
+	switch op {
+	case opTopic:
+		name := d.Str()
+		err = s.putTopic(name, d.I())
+	case opDropTopic:
+		err = s.dropTopic(d.Str())
+	case opSub:
+		c := model.GetConfig(&d)
+		if len(c.Subs) == 1 {
+			err = s.putSub(c.Subs[0])
+		}
+	case opDropSub:
+		err = s.dropSub(d.Str())
+	case opSnap:
+		name := d.Str()
+		sub := d.Str()
+		err = s.putSnap(name, sub, d.I())
+	case opDropSnap:
+		err = s.dropSnap(d.Str())
+	case opSplit:
+		t := d.Str()
+		err = s.split(t, d.Int())
+	case opAddNode:
+		id := d.Str()
+		rpc := d.Str()
+		s.addNode(id, rpc, d.Str())
+	case opDropNode:
+		err = s.dropNode(d.Str())
+	case opDrainNode:
+		id := d.Str()
+		err = s.drain(id, d.Bool())
+	default:
+		return errors.New("meta: unknown command")
+	}
+	return err
+}
+
+func (s *State) id() uint32 {
+	i := s.NextID
+	s.NextID++
+	return i
+}
+
+func (s *State) putTopic(name string, retain int64) error {
+	for i := 0; i < len(s.Cfg.Topics); i++ {
+		if s.Cfg.Topics[i].Name == name {
+			if s.Cfg.Topics[i].RetainAckedMs != retain {
+				s.Cfg.Topics[i].RetainAckedMs = retain
+				s.Cfg.Version++
+			}
+			return nil
+		}
+	}
+	s.Cfg.Topics = append(s.Cfg.Topics, model.Topic{ID: s.id(), Name: name, RetainAckedMs: retain})
+	s.Cfg.Version++
+	return nil
+}
+
+func (s *State) dropTopic(name string) error {
+	id := uint32(0)
+	if t := s.Cfg.TopicByName(name); t != nil {
+		id = t.ID
+	}
+	if id == 0 {
+		return fmt.Errorf("not found: topic %s", name)
+	}
+	for i := 0; i < len(s.Cfg.Subs); i++ {
+		if s.Cfg.Subs[i].TopicID == id {
+			return fmt.Errorf("conflict: topic %s has subscription %s", name, s.Cfg.Subs[i].Name)
+		}
+	}
+	var snaps Vec[model.Snapshot]
+	for _, x := range s.Cfg.Snapshots {
+		if x.TopicID != id {
+			snaps = append(snaps, x)
+		}
+	}
+	s.Cfg.Snapshots = move snaps
+	var rest Vec[model.Topic]
+	for _, t := range s.Cfg.Topics {
+		if t.ID != id {
+			rest = append(rest, t)
+		}
+	}
+	s.Cfg.Topics = move rest
+	s.Cfg.Version++
+	return nil
+}
+
+// slot finds a free claim bit of a topic, -1 when all are taken.
+func (s *const State) slot(topic uint32) int {
+	used := uint64(0)
+	for _, x := range s.Cfg.Subs {
+		if x.TopicID == topic {
+			used |= uint64(1) << uint(x.Slot)
+		}
+	}
+	for _, x := range s.Cfg.Snapshots {
+		if x.TopicID == topic {
+			used |= uint64(1) << uint(x.Slot)
+		}
+	}
+	for i := 0; i < model.MaxSlots; i++ {
+		if used>>uint(i)&1 == 0 {
+			return i
+		}
+	}
+	return -1
+}
+
+func (s *State) putSub(n0 model.Sub) error {
+	n := n0
+	for i := 0; i < len(s.Cfg.Subs); i++ {
+		old := s.Cfg.Subs[i]
+		if old.Name != n.Name {
+			continue
+		}
+		if old.Topic != n.Topic {
+			return fmt.Errorf("conflict: subscription %s belongs to topic %s", n.Name, old.Topic)
+		}
+		if old.Filter != n.Filter || old.Ordered != n.Ordered {
+			return fmt.Errorf("conflict: filter and ordered cannot change after subscription %s was created", n.Name)
+		}
+		n.ID, n.Slot, n.TopicID = old.ID, old.Slot, old.TopicID
+		if n != old {
+			s.Cfg.Subs[i] = n
+			s.Cfg.Version++
+		}
+		return nil
+	}
+	if t := s.Cfg.TopicByName(n.Topic); t != nil {
+		n.TopicID = t.ID
+	} else {
+		return fmt.Errorf("not found: topic %s", n.Topic)
+	}
+	n.Slot = s.slot(n.TopicID)
+	if n.Slot < 0 {
+		return fmt.Errorf("limit: topic %s has %d subscriptions and snapshots", n.Topic, model.MaxSlots)
+	}
+	n.ID = s.id()
+	s.Cfg.Subs = append(s.Cfg.Subs, n)
+	s.Cfg.Version++
+	return nil
+}
+
+func (s *State) dropSub(name string) error {
+	for i := 0; i < len(s.Cfg.Subs); i++ {
+		if s.Cfg.Subs[i].Name == name {
+			_ = s.Cfg.Subs.Remove(i)
+			s.Cfg.Version++
+			return nil
+		}
+	}
+	return fmt.Errorf("not found: subscription %s", name)
+}
+
+func (s *State) putSnap(name, sub string, expires int64) error {
+	if s.Cfg.SnapshotByName(name) != nil {
+		return fmt.Errorf("conflict: snapshot %s exists", name)
+	}
+	n := model.Snapshot{Name: name, ExpiresMs: expires}
+	if x := s.Cfg.SubByName(sub); x != nil {
+		n.TopicID, n.Topic, n.SourceSub, n.Filter = x.TopicID, x.Topic, x.ID, x.Filter
+	} else {
+		return fmt.Errorf("not found: subscription %s", sub)
+	}
+	n.Slot = s.slot(n.TopicID)
+	if n.Slot < 0 {
+		return fmt.Errorf("limit: topic %s has %d subscriptions and snapshots", n.Topic, model.MaxSlots)
+	}
+	n.ID = s.id()
+	s.Cfg.Snapshots = append(s.Cfg.Snapshots, n)
+	s.Cfg.Version++
+	return nil
+}
+
+func (s *State) dropSnap(name string) error {
+	for i := 0; i < len(s.Cfg.Snapshots); i++ {
+		if s.Cfg.Snapshots[i].Name == name {
+			_ = s.Cfg.Snapshots.Remove(i)
+			s.Cfg.Version++
+			return nil
+		}
+	}
+	return fmt.Errorf("not found: snapshot %s", name)
+}
+
+func (s *State) split(tenant string, ways int) error {
+	if ways > s.Shards {
+		return fmt.Errorf("invalid: %d ways with %d shards", ways, s.Shards)
+	}
+	for i := 0; i < len(s.Cfg.Splits); i++ {
+		if s.Cfg.Splits[i].Tenant == tenant {
+			// The entry stays even at 1 way: the old shards may still hold
+			// messages, which are delivered from where they are.
+			s.Cfg.Splits[i].Ways = ways
+			s.Cfg.Version++
+			return nil
+		}
+	}
+	if ways > 1 {
+		s.Cfg.Splits = append(s.Cfg.Splits, model.Split{Tenant: tenant, Ways: ways})
+		s.Cfg.Version++
+	}
+	return nil
+}
+
+// ---- nodes and placement ----
+
+func (s *State) addNode(id, rpc, http string) {
+	for i := 0; i < len(s.Nodes); i++ {
+		if s.Nodes[i].ID == id {
+			s.Nodes[i].RPC, s.Nodes[i].HTTP, s.Nodes[i].Draining = rpc, http, false
+			s.balance()
+			return
+		}
+	}
+	s.NextNum++
+	s.Nodes = append(s.Nodes, Node{ID: id, RPC: rpc, HTTP: http, Num: s.NextNum})
+	s.balance()
+}
+
+func (s *State) drain(id string, on bool) error {
+	for i := 0; i < len(s.Nodes); i++ {
+		if s.Nodes[i].ID == id {
+			s.Nodes[i].Draining = on
+			s.balance()
+			return nil
+		}
+	}
+	return fmt.Errorf("not found: node %s", id)
+}
+
+func (s *State) dropNode(id string) error {
+	for i := 0; i < len(s.Nodes); i++ {
+		if s.Nodes[i].ID == id {
+			if len(s.Nodes) == 1 {
+				return errors.New("conflict: the last node cannot be removed")
+			}
+			_ = s.Nodes.Remove(i)
+			s.balance()
+			return nil
+		}
+	}
+	return fmt.Errorf("not found: node %s", id)
+}
+
+func (s *const State) Node(id string) ?Node {
+	for i := 0; i < len(s.Nodes); i++ {
+		if s.Nodes[i].ID == id {
+			return s.Nodes[i]
+		}
+	}
+	return nil
+}
+
+// Voters are the nodes that should vote in the meta group.
+func (s *const State) Voters() Vec[string] {
+	var out Vec[string]
+	for _, n := range s.Nodes {
+		if !n.Draining && len(out) < MaxVoters {
+			out = append(out, n.ID)
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, s.Nodes[0].ID)
+	}
+	return move out
+}
+
+// balance fits Place to the nodes, moving as little as it can: replicas on
+// nodes that left are replaced, missing ones added, and then replicas move
+// from the fullest node to the emptiest until they differ by at most one.
+// Preferred leaders are then spread the same way.
+func (s *State) balance() {
+	var ids Vec[string]
+	for _, n := range s.Nodes {
+		if !n.Draining {
+			ids = append(ids, n.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	rf := s.Replica
+	if rf > len(ids) {
+		rf = len(ids)
+	}
+	load := map[string]int{}
+	for _, id := range ids {
+		load[id] = 0
+	}
+	for i := 0; i < len(s.Place); i++ {
+		var keep Vec[string]
+		for _, id := range s.Place[i] {
+			if slices.Contains(ids[:], id) && len(keep) < rf {
+				keep = append(keep, id)
+				load[id]++
+			}
+		}
+		s.Place[i] = move keep
+	}
+	for i := 0; i < len(s.Place); i++ {
+		for len(s.Place[i]) < rf {
+			best := ""
+			for _, id := range ids {
+				if !slices.Contains(s.Place[i][:], id) && (best == "" || load[id] < load[best]) {
+					best = id
+				}
+			}
+			s.Place[i] = append(s.Place[i], best)
+			load[best]++
+		}
+	}
+	for {
+		hi, lo := ids[0], ids[0]
+		for _, id := range ids {
+			if load[id] > load[hi] {
+				hi = id
+			}
+			if load[id] < load[lo] {
+				lo = id
+			}
+		}
+		if load[hi]-load[lo] <= 1 {
+			break
+		}
+		moved := false
+		for i := 0; i < len(s.Place) && !moved; i++ {
+			if !slices.Contains(s.Place[i][:], lo) {
+				for k := 0; k < len(s.Place[i]); k++ {
+					if s.Place[i][k] == hi {
+						s.Place[i][k] = lo
+						load[hi]--
+						load[lo]++
+						moved = true
+						break
+					}
+				}
+			}
+		}
+		if !moved {
+			break
+		}
+	}
+	leads := map[string]int{}
+	for i := 0; i < len(s.Place); i++ {
+		first := s.Place[i][0]
+		leads[first]++
+	}
+	for changed := true; changed; {
+		changed = false
+		for i := 0; i < len(s.Place); i++ {
+			b := 0
+			for k := 1; k < len(s.Place[i]); k++ {
+				if leads[s.Place[i][k]] < leads[s.Place[i][b]] {
+					b = k
+				}
+			}
+			x, y := s.Place[i][0], s.Place[i][b]
+			if leads[x]-leads[y] > 1 {
+				s.Place[i][0], s.Place[i][b] = y, x
+				leads[x]--
+				leads[y]++
+				changed = true
+			}
+		}
+	}
+}
+
+// ---- snapshot ----
+
+func (s *const State) Snapshot() Vec[byte] {
+	var b Vec[byte]
+	codec.PutU(&b, uint64(s.Shards))
+	codec.PutU(&b, uint64(s.Replica))
+	codec.PutU(&b, uint64(s.NextNum))
+	codec.PutU(&b, uint64(s.NextID))
+	codec.PutU(&b, uint64(len(s.Nodes)))
+	for _, n := range s.Nodes {
+		codec.PutStr(&b, n.ID)
+		codec.PutStr(&b, n.RPC)
+		codec.PutStr(&b, n.HTTP)
+		codec.PutU(&b, uint64(n.Num))
+		codec.PutBool(&b, n.Draining)
+	}
+	codec.PutU(&b, uint64(len(s.Place)))
+	for i := 0; i < len(s.Place); i++ {
+		codec.PutU(&b, uint64(len(s.Place[i])))
+		for _, id := range s.Place[i] {
+			codec.PutStr(&b, id)
+		}
+	}
+	model.PutConfig(&b, &s.Cfg)
+	return move b
+}
+
+func Restore(data []const byte) (State, error) {
+	d := codec.NewDec(data)
+	var s State
+	s.Shards = d.Int()
+	s.Replica = d.Int()
+	s.NextNum = uint32(d.U())
+	s.NextID = uint32(d.U())
+	n := d.Count()
+	for i := 0; i < n && !d.Bad(); i++ {
+		id := d.Str()
+		rpc := d.Str()
+		http := d.Str()
+		num := uint32(d.U())
+		s.Nodes = append(s.Nodes, Node{ID: id, RPC: rpc, HTTP: http, Num: num, Draining: d.Bool()})
+	}
+	n = d.Count()
+	for i := 0; i < n && !d.Bad(); i++ {
+		var p Vec[string]
+		k := d.Count()
+		for j := 0; j < k && !d.Bad(); j++ {
+			p = append(p, d.Str())
+		}
+		s.Place = append(s.Place, move p)
+	}
+	s.Cfg = model.GetConfig(&d)
+	if !d.Done() {
+		return _, errors.New("meta: damaged snapshot")
+	}
+	return move s, nil
+}

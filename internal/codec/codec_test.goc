@@ -1,0 +1,32 @@
+package codec
+
+import "testing"
+
+func TestRoundTrip(t *testing.T) {
+	var b Vec[byte]
+	for _, x := range []const int64{0, 1, -1, 63, -64, 1 << 40, -(1 << 62), 9223372036854775807, -9223372036854775808} {
+		PutI(&b, x)
+		PutU(&b, uint64(x))
+	}
+	PutStr(&b, "店铺")
+	PutBool(&b, true)
+	d := NewDec(b[:])
+	for _, x := range []const int64{0, 1, -1, 63, -64, 1 << 40, -(1 << 62), 9223372036854775807, -9223372036854775808} {
+		if g := d.I(); g != x {
+			t.Fatalf("I: got %d want %d", g, x)
+		}
+		if g := d.U(); g != uint64(x) {
+			t.Fatalf("U: got %d want %d", g, uint64(x))
+		}
+	}
+	if d.Str() != "店铺" || !d.Bool() || !d.Done() {
+		t.Fatalf("tail")
+	}
+	short := NewDec(b[:3])
+	_ = short.Str()
+	bad := NewDec([]const byte{200, 1, 7})
+	_ = bad.Str()
+	if !bad.Bad() {
+		t.Fatalf("a length past the end must fail")
+	}
+}

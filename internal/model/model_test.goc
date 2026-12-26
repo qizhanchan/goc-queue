@@ -1,0 +1,54 @@
+package model
+
+import (
+	"testing"
+
+	"github.com/qizhanchan/goc-queue/internal/codec"
+)
+
+func TestFilter(t *testing.T) {
+	attrs := Vec[Attr]{Attr{Key: "type", Value: "order.paid"}, Attr{Key: "region", Value: "eu-west"}}
+	type tc struct {
+		f    string
+		want bool
+	}
+	for _, c := range []const tc{
+		{"", true},
+		{`attributes.type = "order.paid"`, true},
+		{`attributes.type != "order.paid"`, false},
+		{`attributes.none != "x"`, true},
+		{`attributes:region AND NOT attributes:test`, true},
+		{`hasPrefix(attributes.region, "us-") OR attributes.type="order.paid"`, true},
+		{`NOT (hasPrefix(attributes.region, "eu-") AND attributes:type)`, false},
+		{`attributes."type" = "x" OR attributes:nope`, false},
+	} {
+		f, err := ParseFilter(c.f)
+		if err != nil {
+			t.Fatalf("%s: %v", c.f, err)
+		}
+		if g := f.Match(attrs[:]); g != c.want {
+			t.Errorf("%s: got %v", c.f, g)
+		}
+	}
+	for _, bad := range []const string{"x", `attributes.a = b`, `attributes.a = "b`, `(attributes:a`, `attributes:a attributes:b`, `NOT`} {
+		if _, err := ParseFilter(bad); err == nil {
+			t.Errorf("%s: accepted", bad)
+		}
+	}
+}
+
+func TestConfigRoundTrip(t *testing.T) {
+	var c Config
+	c.Version = 9
+	c.Topics = append(c.Topics, Topic{ID: 1, Name: "orders", RetainAckedMs: 5})
+	c.Subs = append(c.Subs, Sub{ID: 2, Name: "s", TopicID: 1, Topic: "orders", Slot: 3, AckDeadlineMs: 1000, Ordered: true, Filter: "attributes:a"})
+	c.Snapshots = append(c.Snapshots, Snapshot{ID: 3, Name: "snap", TopicID: 1, Slot: 4, SourceSub: 2, ExpiresMs: 77})
+	c.Splits = append(c.Splits, Split{Tenant: "big", Ways: 4})
+	var b Vec[byte]
+	PutConfig(&b, &c)
+	d := codec.NewDec(b[:])
+	g := GetConfig(&d)
+	if !d.Done() || g.Version != 9 || g.Subs[0] != c.Subs[0] || g.Topics[0] != c.Topics[0] || g.Snapshots[0] != c.Snapshots[0] || g.Ways("big") != 4 {
+		t.Fatalf("mismatch")
+	}
+}

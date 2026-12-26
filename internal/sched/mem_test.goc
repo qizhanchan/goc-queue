@@ -1,0 +1,12 @@
+package sched
+
+import "testing"
+
+// What a micro queue costs: the tenant's entry, plus its name in the map.
+func TestSizes(t *testing.T) {
+	n := int(unsafe.Sizeof(tenant{}))
+	t.Logf("tenant %d, item %d, lease %d, timer %d bytes", n, int(unsafe.Sizeof(item{})), int(unsafe.Sizeof(lease{})), int(unsafe.Sizeof(timer{})))
+	if n > 152 {
+		t.Fatalf("a tenant's entry has grown to %d bytes", n)
+	}
+}

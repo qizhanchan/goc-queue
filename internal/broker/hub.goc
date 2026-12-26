@@ -1,0 +1,237 @@
+package broker
+
+import (
+	"sync"
+
+	"exec"
+)
+
+// Hub knows, on every node, which shards have something to deliver for each
+// subscription, and shares consumers out among them. A shard is fair among
+// its own tenants; the hub makes the whole fair: a shard with a thousand
+// waiting shops gets a thousand times the deliveries of a shard with one
+// (stride scheduling on the shards' tenant weights).
+
+type source struct {
+	weight int64
+	avail  int
+	pass   float64
+}
+
+type subHub struct {
+	shards  map[uint64]source
+	vtime   float64
+	waiters Vec[waiterRef]
+}
+
+type waiterRef struct {
+	id  uint64
+	sig exec.Signal
+}
+
+type hubState struct {
+	subs    map[uint32]subHub
+	nextID  uint64
+	streams map[uint64]streamRef
+}
+
+type streamRef struct {
+	free int
+	sig  exec.Signal
+}
+
+type Hub struct{ st sync.Mutex[hubState] }
+
+func newHub() Hub { return Hub{st: sync.NewMutex[hubState](hubState{nextID: 1})} }
+
+// Avail is one shard's news about one subscription.
+type Avail struct {
+	Sub    uint32
+	Shard  uint64
+	Weight int64
+	N      int
+}
+
+// Update takes in what shards reported and wakes as many waiting pulls as
+// there are messages for.
+func (h *const Hub) Update(us []const Avail) {
+	var wake Vec[exec.Signal]
+	h.st.With(func(s *hubState) {
+		for _, u := range us {
+			if &s.subs[u.Sub] == nil {
+				if u.N == 0 {
+					continue
+				}
+				s.subs[u.Sub] = subHub{}
+			}
+			sh := &s.subs[u.Sub] ?? panic("hub")
+			if u.N == 0 {
+				delete(sh.shards, u.Shard)
+				continue
+			}
+			if x := &sh.shards[u.Shard]; x != nil {
+				x.weight, x.avail = u.Weight, u.N
+			} else {
+				// Joins at the current virtual time: no credit for having
+				// been idle, no wait either.
+				sh.shards[u.Shard] = source{weight: u.Weight, avail: u.N, pass: sh.vtime}
+			}
+			for n := u.N; n > 0 && len(sh.waiters) > 0; n-- {
+				w := sh.waiters.Remove(0)
+				wake = append(wake, w.sig)
+			}
+		}
+	})
+	for i := 0; i < len(wake); i++ {
+		wake[i].Fire()
+	}
+}
+
+// Portion is a part of a pull sent to one shard.
+type Portion struct {
+	Shard uint64
+	N     int
+}
+
+// Plan shares out up to max deliveries. With nothing available it registers
+// sig (when wait is set) and returns nothing; the registration's id is for
+// Forget. only limits the choice to those shards when not empty.
+func (h *const Hub) Plan(sub uint32, max int, wait ?*const exec.Signal, only []const uint64) (Vec[Portion], uint64) {
+	var out Vec[Portion]
+	id := uint64(0)
+	h.st.With(func(s *hubState) {
+		if sh := &s.subs[sub]; sh != nil {
+			chunk := max / 32
+			if chunk < 1 {
+				chunk = 1
+			}
+			left := max
+			for left > 0 {
+				best := uint64(0)
+				pass := 0.0
+				found := false
+				for g, x := range sh.shards {
+					if x.avail <= 0 || (len(only) > 0 && !has(only, g)) {
+						continue
+					}
+					if !found || x.pass < pass || (x.pass == pass && g < best) {
+						best, pass, found = g, x.pass, true
+					}
+				}
+				if !found {
+					break
+				}
+				n := chunk
+				if n > left {
+					n = left
+				}
+				if pass > sh.vtime {
+					sh.vtime = pass
+				}
+				if x := &sh.shards[best]; x != nil {
+					if n > x.avail {
+						n = x.avail
+					}
+					x.avail -= n
+					x.pass += float64(n) / float64(x.weight)
+				}
+				left -= n
+				merged := false
+				for i := 0; i < len(out); i++ {
+					if out[i].Shard == best {
+						out[i].N += n
+						merged = true
+					}
+				}
+				if !merged {
+					out = append(out, Portion{Shard: best, N: n})
+				}
+			}
+		}
+		if len(out) == 0 {
+			if w := wait; w != nil {
+				if &s.subs[sub] == nil {
+					s.subs[sub] = subHub{}
+				}
+				id = s.nextID
+				s.nextID++
+				if sh := &s.subs[sub]; sh != nil {
+					sh.waiters = append(sh.waiters, waiterRef{id: id, sig: *w})
+				}
+			}
+		}
+	})
+	return move out, id
+}
+
+func has(v []const uint64, x uint64) bool {
+	for _, y := range v {
+		if x == y {
+			return true
+		}
+	}
+	return false
+}
+
+// Forget removes a waiting pull that gave up.
+func (h *const Hub) Forget(sub uint32, id uint64) {
+	h.st.With(func(s *hubState) {
+		if sh := &s.subs[sub]; sh != nil {
+			for i := 0; i < len(sh.waiters); i++ {
+				if sh.waiters[i].id == id {
+					_ = sh.waiters.Remove(i)
+					break
+				}
+			}
+			if len(sh.waiters) == 0 && len(sh.shards) == 0 {
+				delete(s.subs, sub)
+			}
+		}
+	})
+}
+
+// Waiting is the number of parked pulls.
+func (h *const Hub) Waiting() int {
+	n := 0
+	h.st.With(func(s *hubState) {
+		for _, x := range s.subs {
+			n += len(x.waiters)
+		}
+	})
+	return n
+}
+
+// ---- streams: how many more deliveries a streaming consumer takes ----
+
+func (h *const Hub) openStream(id uint64, limit int, sig exec.Signal) {
+	h.st.With(func(s *hubState) { s.streams[id] = streamRef{free: limit, sig: sig} })
+}
+
+func (h *const Hub) closeStream(id uint64) {
+	h.st.With(func(s *hubState) { delete(s.streams, id) })
+}
+
+func (h *const Hub) streamFree(id uint64, take int) int {
+	n := 0
+	h.st.With(func(s *hubState) {
+		if x := &s.streams[id]; x != nil {
+			x.free -= take
+			n = x.free
+		}
+	})
+	return n
+}
+
+// Credit returns the places of settled deliveries to their streams.
+func (h *const Hub) Credit(owners []const uint64) {
+	h.st.With(func(s *hubState) {
+		for _, o := range owners {
+			if x := &s.streams[o]; x != nil {
+				x.free++
+				if x.free == 1 {
+					x.sig.Fire()
+				}
+			}
+		}
+	})
+}

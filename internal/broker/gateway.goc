@@ -1,0 +1,573 @@
+package broker
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"mem"
+	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"exec"
+	"future"
+
+	"github.com/qizhanchan/goc-queue/internal/meta"
+	"github.com/qizhanchan/goc-queue/internal/model"
+	"github.com/qizhanchan/goc-queue/internal/sched"
+	"github.com/qizhanchan/goc-queue/internal/shard"
+)
+
+// Gateway is what an event loop uses to reach the cluster: any node takes
+// any request and forwards its parts to the shards' leaders. Each loop has
+// its own.
+type Gateway struct {
+	Sh  Shared
+	net Net
+	rt  exec.Rt
+}
+
+func (n *const Node) Gateway(rt exec.Rt) Gateway { return Gateway{Sh: n.Sh, net: n.Net, rt: rt} }
+
+const (
+	opLimit   = 10 * time.Second // for an operation, retries included
+	askLimit  = 5 * time.Second
+	retryWait = 20 * time.Millisecond
+)
+
+var roundRobin atomic.Uint64
+
+// AckID names a delivery.
+func AckID(shard0 uint64, d *const Delivery) string {
+	return strconv.FormatUint(shard0, 36) + "-" + strconv.FormatUint(d.Seq, 36) + "-" + strconv.FormatUint(d.Term, 36) + "-" + strconv.FormatUint(uint64(d.Lease), 36)
+}
+
+func parseAckID(s string) (uint64, AckItem, bool) {
+	p := strings.Split(s, "-")
+	if len(p) != 4 {
+		return 0, AckItem{}, false
+	}
+	var v [4]uint64
+	for i := 0; i < 4; i++ {
+		x, err := strconv.ParseUint(p[i], 36, 64)
+		if err != nil {
+			return 0, AckItem{}, false
+		}
+		v[i] = x
+	}
+	return v[0], AckItem{Seq: v[1], Term: v[2], Lease: uint32(v[3])}, v[0] > 0
+}
+
+// ask sends a request to each of some groups, again to those that turn out
+// to have another leader, until all have answered or time is up.
+async func (g *const Gateway) ask(groups []const uint64, mk func(i int) Req) Vec[Resp] {
+	var out Vec[?Resp]
+	for i := 0; i < len(groups); i++ {
+		out = append(out, nil)
+	}
+	until := nowMs() + opLimit.Milliseconds()
+	for {
+		var todo Vec[int]
+		for i := 0; i < len(groups); i++ {
+			if out[i] == nil {
+				todo.push(i)
+			}
+		}
+		if len(todo) == 0 {
+			break
+		}
+		c := newCall(&g.rt, len(todo))
+		var asked Vec[string]
+		for k := 0; k < len(todo); k++ {
+			asked = append(asked, g.Sh.Leader(groups[todo[k]]).Node)
+			g.net.Ask(groups[todo[k]], mk(todo[k]), c, k)
+		}
+		rs := await c.wait(g.rt, askLimit)
+		again := false
+		over := nowMs() >= until
+		for k := 0; k < len(todo); k++ {
+			// What may have happened is asked again too: every operation is
+			// idempotent, except that a publish without a dedup id can then
+			// be stored twice (at-least-once publishing).
+			if rs[k].Code != CodeOK && rs[k].Code != CodeRefused && !over {
+				if rs[k].Code == CodeUnavailable {
+					grp := groups[todo[k]]
+					g.Sh.dropLeader(grp, asked[k])
+				}
+				again = true
+				continue
+			}
+			out[todo[k]] = mem.Take(&rs[k])
+		}
+		if again {
+			await g.rt.Sleep(retryWait)
+		}
+	}
+	var done Vec[Resp]
+	for i := 0; i < len(out); i++ {
+		if r := mem.Take(&out[i]); r != nil {
+			done = append(done, move r)
+		}
+	}
+	return move done
+}
+
+func codeError(r *const Resp) error {
+	switch r.Code {
+	case CodeOK:
+		return nil
+	case CodeRefused:
+		return errors.New(r.Err)
+	case CodeNotLeader, CodeBusy:
+		return errors.New("unavailable: no leader took the request; nothing happened")
+	}
+	return errors.New("unavailable: the outcome is unknown; retry (use dedupId when publishing)")
+}
+
+// ---- publishing ----
+
+// NewMessage is a message to publish.
+type NewMessage struct {
+	Tenant string
+	Key    string
+	Prio   uint8
+	Due    int64
+	Dedup  string
+	Body   Vec[byte] // shard.EncodeBody
+}
+
+type Published struct {
+	ID    string
+	Code  uint8
+	Error string
+}
+
+func resultText(code uint8) string {
+	switch code {
+	case shard.OK, shard.Duplicate:
+		return ""
+	case shard.NoTopic:
+		return "not found: topic"
+	case shard.Backlog:
+		return "limit: the tenant's backlog is full"
+	case RateLimited:
+		return "limit: the tenant publishes too fast"
+	case Full:
+		return "limit: the node stores as many messages as it may"
+	case BadLease:
+		return "conflict: the delivery is not current"
+	}
+	return "refused"
+}
+
+async func (g *const Gateway) Publish(topic string, items []const NewMessage) (Vec[Published], error) {
+	id := uint32(0)
+	shards := 0
+	var where Vec[uint64]
+	g.Sh.Meta.With(func(m *meta.State) {
+		if t := m.Cfg.TopicByName(topic); t != nil {
+			id = t.ID
+		}
+		shards = m.Shards
+		for i := 0; i < len(items); i++ {
+			ways := 1
+			if len(m.Cfg.Splits) > 0 {
+				ways = m.Cfg.Ways(items[i].Tenant)
+			}
+			way := 0
+			if ways > 1 {
+				// A split tenant keeps each ordering key on one shard.
+				if items[i].Key != "" {
+					way = int(model.Hash(items[i].Key) % uint64(ways))
+				} else {
+					way = int(roundRobin.Add(1) % uint64(ways))
+				}
+			}
+			where.push(uint64(model.ShardOf(items[i].Tenant, way, ways, shards)) + 1)
+		}
+	})
+	if id == 0 {
+		return _, fmt.Errorf("not found: topic %s", topic)
+	}
+	var groups Vec[uint64]
+	var parts Vec[Vec[int]]
+	at := map[uint64]int{}
+	for i := 0; i < len(where); i++ {
+		w := where[i]
+		if &at[w] == nil {
+			at[w] = len(groups)
+			groups.push(w)
+			parts = append(parts, Vec[int]{})
+		}
+		parts[at[w]].push(i)
+	}
+	rs := await g.ask(groups[:], func(k int) Req {
+		var ps Vec[shard.Pub]
+		for _, i := range parts[k] {
+			x := &items[i]
+			var body Vec[byte]
+			body = append(body, x.Body[:]...)
+			ps = append(ps, shard.Pub{Topic: id, Tenant: x.Tenant, Key: x.Key, Prio: x.Prio, Due: x.Due, Dedup: x.Dedup, Body: move body})
+		}
+		return Req.Pub(move ps)
+	})
+	var out Vec[Published]
+	for i := 0; i < len(items); i++ {
+		out = append(out, Published{})
+	}
+	for k := 0; k < len(groups); k++ {
+		err := codeError(&rs[k])
+		for j := 0; j < len(parts[k]); j++ {
+			i := parts[k][j]
+			if err != nil {
+				out[i] = Published{Code: 100 + rs[k].Code, Error: err.Error()}
+			} else if j < len(rs[k].Results) {
+				r := rs[k].Results[j]
+				out[i] = Published{Code: r.Code, Error: resultText(r.Code)}
+				if r.Seq != 0 {
+					out[i].ID = MessageID(groups[k], r.Seq)
+				}
+			}
+		}
+	}
+	return move out, nil
+}
+
+// ---- pulling ----
+
+type Pulled struct {
+	Shard uint64
+	D     Delivery
+}
+
+// Pull takes up to max deliveries, waiting up to waitMs for the first.
+async func (g *const Gateway) Pull(sub uint32, max int, waitMs, ackMs int64, owner uint64, only Vec[uint64]) Vec[Pulled] {
+	var out Vec[Pulled]
+	until := nowMs() + waitMs
+	for {
+		sig, serr := g.rt.NewSignal()
+		if serr != nil {
+			return move out
+		}
+		plan, id := g.Sh.Hub.Plan(sub, max, &sig, only[:])
+		if len(plan) == 0 {
+			left := until - nowMs()
+			if left <= 0 || g.Sh.Stopping() {
+				g.Sh.Hub.Forget(sub, id)
+				return move out
+			}
+			if left > 500 {
+				left = 500 // look again: news from another node can get lost
+			}
+			rt := g.rt
+			_ = await future.Race[bool](async func() bool {
+				await sig.Wait(rt)
+				return true
+			}, async func() bool {
+				await rt.Sleep(time.Duration(left) * time.Millisecond)
+				return false
+			})
+			g.Sh.Hub.Forget(sub, id)
+			continue
+		}
+		c := newCall(&g.rt, len(plan))
+		for i := 0; i < len(plan); i++ {
+			g.net.Ask(plan[i].Shard, Req.Pull{Sub: sub, Max: plan[i].N, AckMs: ackMs, Owner: owner}, c, i)
+		}
+		rs := await c.wait(g.rt, askLimit)
+		var gone Vec[Avail]
+		for i := 0; i < len(rs); i++ {
+			if rs[i].Code != CodeOK {
+				gone = append(gone, Avail{Sub: sub, Shard: plan[i].Shard})
+				continue
+			}
+			ms := mem.Take(&rs[i].Msgs)
+			slices.Reverse(ms[:])
+			for len(ms) > 0 {
+				out = append(out, Pulled{Shard: plan[i].Shard, D: ms.Pop() ?? panic("pull")})
+			}
+		}
+		if len(gone) > 0 {
+			g.Sh.Hub.Update(gone[:])
+		}
+		if len(out) > 0 {
+			return move out
+		}
+		if nowMs() >= until {
+			return move out
+		}
+		await g.rt.Sleep(time.Millisecond)
+	}
+}
+
+// Settle acks, nacks or extends deliveries; a text per id says what was
+// wrong with it, "" for nothing.
+async func (g *const Gateway) Settle(sub uint32, kind uint8, ms int64, ids []const string) Vec[string] {
+	var out Vec[string]
+	var groups Vec[uint64]
+	var parts Vec[Vec[int]]
+	var items Vec[Vec[AckItem]]
+	at := map[uint64]int{}
+	n := uint64(g.Sh.Shards())
+	for i := 0; i < len(ids); i++ {
+		s, it, ok := parseAckID(ids[i])
+		if !ok || s > n {
+			out = append(out, "invalid: ack id")
+			continue
+		}
+		out = append(out, "")
+		if &at[s] == nil {
+			at[s] = len(groups)
+			groups.push(s)
+			parts = append(parts, Vec[int]{})
+			items = append(items, Vec[AckItem]{})
+		}
+		parts[at[s]].push(i)
+		items[at[s]].push(it)
+	}
+	rs := await g.ask(groups[:], func(k int) Req {
+		var v Vec[AckItem]
+		v = append(v, items[k][:]...)
+		return Req.Settle{Sub: sub, Kind: kind, Ms: ms, Items: move v}
+	})
+	for k := 0; k < len(groups); k++ {
+		err := codeError(&rs[k])
+		for j := 0; j < len(parts[k]); j++ {
+			if err != nil {
+				out[parts[k][j]] = err.Error()
+			} else if j < len(rs[k].Results) {
+				out[parts[k][j]] = resultText(rs[k].Results[j].Code)
+			}
+		}
+	}
+	return move out
+}
+
+// ---- administration ----
+
+// Admin runs a configuration command and waits until every shard has it, so
+// what is done next sees it.
+async func (g *const Gateway) Admin(cmd *const meta.Cmd) error {
+	rs := await g.ask([]const uint64{metaGroup}, func(i int) Req { return Req.Ops{Meta: true, Data: meta.Encode(cmd)} })
+	if err := codeError(&rs[0]); err != nil {
+		return err
+	}
+	version, perr := strconv.ParseUint(rs[0].Data, 10, 64)
+	if perr != nil {
+		return nil
+	}
+	until := nowMs() + opLimit.Milliseconds()
+	for g.Sh.CfgVersion() < version || g.Sh.CfgReached() < version {
+		if nowMs() > until {
+			return errors.New("unavailable: saved, but not every shard has taken it over yet")
+		}
+		await g.rt.Sleep(5 * time.Millisecond)
+	}
+	return nil
+}
+
+func (g *const Gateway) shardList() Vec[uint64] {
+	var out Vec[uint64]
+	for i := 1; i <= g.Sh.Shards(); i++ {
+		out.push(uint64(i))
+	}
+	return move out
+}
+
+// tenantShards are the shards a tenant's messages can be on.
+func (g *const Gateway) tenantShards(tenant string) Vec[uint64] {
+	var out Vec[uint64]
+	g.Sh.Meta.With(func(m *meta.State) {
+		ways := m.Cfg.Ways(tenant)
+		for w := 0; w < ways; w++ {
+			out.push(uint64(model.ShardOf(tenant, w, ways, m.Shards)) + 1)
+		}
+	})
+	return move out
+}
+
+// everywhere runs an encoded operation on the shards that concern a tenant
+// ("" = all) and sums up the results.
+async func (g *const Gateway) everywhere(tenant string, op Vec[byte]) (int, error) {
+	groups := g.shardList()
+	if tenant != "" {
+		groups = g.tenantShards(tenant)
+	}
+	rs := await g.ask(groups[:], func(i int) Req {
+		var b Vec[byte]
+		b = append(b, op[:]...)
+		return Req.Ops{Data: move b}
+	})
+	n := 0
+	for i := 0; i < len(rs); i++ {
+		if err := codeError(&rs[i]); err != nil {
+			return n, err
+		}
+		for _, x := range rs[i].Results {
+			switch x.Code {
+			case shard.OK:
+				n += x.N
+			case shard.NoSub:
+				return n, errors.New("not found: subscription")
+			case shard.NoSnap:
+				return n, errors.New("not found: snapshot")
+			}
+		}
+	}
+	return n, nil
+}
+
+async func (g *const Gateway) SetPolicy(tenant string, p model.Policy) error {
+	var b Vec[byte]
+	shard.PutPolicy(&b, tenant, &p)
+	_, err := await g.everywhere(tenant, b)
+	return err
+}
+
+async func (g *const Gateway) Redrive(sub uint32, tenant string, limit int) (int, error) {
+	var b Vec[byte]
+	shard.PutRedrive(&b, sub, tenant, limit)
+	n, err := await g.everywhere(tenant, b)
+	return n, err
+}
+
+async func (g *const Gateway) Purge(sub uint32, tenant string, deadOnly bool) (int, error) {
+	var b Vec[byte]
+	shard.PutPurge(&b, sub, tenant, deadOnly)
+	n, err := await g.everywhere(tenant, b)
+	return n, err
+}
+
+async func (g *const Gateway) Seek(sub uint32, at int64, snap uint32) (int, error) {
+	var b Vec[byte]
+	shard.PutSeek(&b, sub, at, snap)
+	n, err := await g.everywhere("", b)
+	return n, err
+}
+
+// Backlog sums up a subscription over all shards.
+async func (g *const Gateway) Backlog(sub uint32, top int) (subStat, error) {
+	groups := g.shardList()
+	rs := await g.ask(groups[:], func(i int) Req { return Req.Stat{Sub: sub, What: StatSub, Top: top} })
+	var out subStat
+	for i := 0; i < len(rs); i++ {
+		if err := codeError(&rs[i]); err != nil {
+			return _, err
+		}
+		var x subStat
+		if err := json.Unmarshal([]const byte(rs[i].Data), &x); err != nil {
+			return _, err
+		}
+		out.Tenants += x.Tenants
+		out.Queued += x.Queued
+		out.Ready += x.Ready
+		out.Inflight += x.Inflight
+		out.Dead += x.Dead
+		out.Oldest = max(out.Oldest, x.Oldest)
+		out.Top = append(out.Top, x.Top[:]...)
+	}
+	slices.SortFunc(out.Top[:], func(a, b sched.TenantStat) int { return b.Backlog + b.Inflight - a.Backlog - a.Inflight })
+	if len(out.Top) > top {
+		out.Top.Truncate(top)
+	}
+	return move out, nil
+}
+
+async func (g *const Gateway) TenantStat(sub uint32, tenant string) (sched.TenantStat, error) {
+	groups := g.tenantShards(tenant)
+	rs := await g.ask(groups[:], func(i int) Req { return Req.Stat{Sub: sub, What: StatTenant, Tenant: tenant} })
+	out := sched.TenantStat{Tenant: tenant}
+	for i := 0; i < len(rs); i++ {
+		if err := codeError(&rs[i]); err != nil {
+			return _, err
+		}
+		var x sched.TenantStat
+		if err := json.Unmarshal([]const byte(rs[i].Data), &x); err != nil {
+			return _, err
+		}
+		out.Backlog += x.Backlog
+		out.Inflight += x.Inflight
+		out.Held = out.Held || x.Held
+	}
+	return out, nil
+}
+
+async func (g *const Gateway) DeadLetters(sub uint32, tenant string, limit int) (Vec[DeadLetter], error) {
+	groups := g.shardList()
+	if tenant != "" {
+		groups = g.tenantShards(tenant)
+	}
+	rs := await g.ask(groups[:], func(i int) Req { return Req.Stat{Sub: sub, What: StatDead, Tenant: tenant, Top: limit} })
+	var out Vec[DeadLetter]
+	for i := 0; i < len(rs); i++ {
+		if err := codeError(&rs[i]); err != nil {
+			return _, err
+		}
+		var x Vec[DeadLetter]
+		if err := json.Unmarshal([]const byte(rs[i].Data), &x); err != nil {
+			return _, err
+		}
+		out = append(out, x[:]...)
+	}
+	if len(out) > limit {
+		out.Truncate(limit)
+	}
+	return move out, nil
+}
+
+// ---- streams ----
+
+// Stream is a consumer that keeps receiving while it has room: at most
+// limit deliveries unsettled at a time.
+type Stream struct {
+	id  uint64
+	hub Hub
+	sig exec.Signal
+}
+
+drop (s *Stream) { s.hub.closeStream(s.id) }
+
+func (g *const Gateway) OpenStream(limit int) (Stream, error) {
+	sig, err := g.rt.NewSignal()
+	if err != nil {
+		return _, err
+	}
+	num := uint64(0)
+	self := g.Sh.Self
+	g.Sh.Meta.With(func(m *meta.State) {
+		if x := m.Node(self); x != nil {
+			num = uint64(x.Num)
+		}
+	})
+	id := num<<48 | (uint64(nowMs())&0xffffffff)<<16 | roundRobin.Add(1)&0xffff
+	g.Sh.Hub.openStream(id, limit, sig)
+	return Stream{id: id, hub: g.Sh.Hub, sig: sig}, nil
+}
+
+// Next returns more deliveries; none after about waitMs without any.
+async func (g *const Gateway) Next(s *const Stream, sub uint32, waitMs, ackMs int64) Vec[Pulled] {
+	free := s.hub.streamFree(s.id, 0)
+	if free <= 0 {
+		rt := g.rt
+		sig := s.sig
+		_ = await future.Race[bool](async func() bool {
+			await sig.Wait(rt)
+			return true
+		}, async func() bool {
+			await rt.Sleep(time.Duration(waitMs) * time.Millisecond)
+			return false
+		})
+		free = s.hub.streamFree(s.id, 0)
+		if free <= 0 {
+			return Vec[Pulled]{}
+		}
+	}
+	// Reserve first: a delivery may be acked before its pull returns.
+	take := min(free, model.MaxPullBatch)
+	_ = s.hub.streamFree(s.id, take)
+	out := await g.Pull(sub, take, waitMs, ackMs, s.id, Vec[uint64]{})
+	_ = s.hub.streamFree(s.id, len(out)-take)
+	return move out
+}

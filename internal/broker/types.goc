@@ -1,0 +1,300 @@
+// Package broker runs a node: worker threads that each own a set of raft
+// groups, the connections between nodes, and the gateway the HTTP front end
+// calls. See docs/design/architecture.md.
+package broker
+
+import (
+	"mem"
+	"sync"
+	"time"
+
+	"exec"
+	"future"
+
+	"github.com/qizhanchan/goc-queue/internal/codec"
+	"github.com/qizhanchan/goc-queue/internal/shard"
+)
+
+// Response codes.
+const (
+	CodeOK          = uint8(0)
+	CodeNotLeader   = uint8(1) // nothing happened: ask the leader
+	CodeLost        = uint8(2) // leadership went away: it may or may not have happened
+	CodeBusy        = uint8(3) // a queue is full
+	CodeRefused     = uint8(4) // Err says why
+	CodeUnavailable = uint8(5) // the node cannot be reached: may or may not have happened
+)
+
+// Extra per-item result codes, after shard's.
+const (
+	resPending  = uint8(255)
+	RateLimited = uint8(20)
+	BadLease    = uint8(21)
+	Full        = uint8(22)
+)
+
+const (
+	KindAck    = uint8(0)
+	KindNack   = uint8(1)
+	KindExtend = uint8(2)
+)
+
+type AckItem struct {
+	Seq   uint64
+	Term  uint64
+	Lease uint32
+}
+
+type Delivery struct {
+	Seq     uint64
+	Term    uint64
+	Lease   uint32
+	Attempt uint32
+	Pub     int64
+	Tenant  string
+	Key     string
+	Body    Vec[byte]
+	// Endpoint is where a push subscription sends this tenant's messages.
+	Endpoint string
+}
+
+// Req is what a group can be asked.
+type Req enum {
+	Pub    Vec[shard.Pub]
+	Ops    struct{ Data Vec[byte]; Meta bool } // encoded operations
+	Pull   struct{ Sub uint32; Max int; AckMs int64; Owner uint64 }
+	Settle struct{ Sub uint32; Kind uint8; Ms int64; Items Vec[AckItem] }
+	Cool   struct{ Sub uint32; Tenant string; Ms int64 } // hold a tenant back
+	Stat   struct{ Sub uint32; What uint8; Tenant string; Top int }
+}
+
+const (
+	StatSub    = uint8(0) // totals and the busiest tenants
+	StatTenant = uint8(1)
+	StatDead   = uint8(2)
+)
+
+type Resp struct {
+	Code    uint8
+	Err     string
+	Results Vec[shard.Result]
+	Msgs    Vec[Delivery]
+	Data    string
+}
+
+func failed(code uint8) Resp { return Resp{Code: code} }
+
+// ---- replies ----
+
+type callState struct {
+	resp Vec[?Resp]
+	left int
+}
+
+// Call collects the answers to requests sent to several groups at once and
+// wakes the task that waits when all are in.
+type Call struct {
+	st  sync.Mutex[callState]
+	sig exec.Signal
+}
+
+func newCall(rt *const exec.Rt, n int) Call {
+	sg, err := rt.NewSignal()
+	if err != nil {
+		panic("broker: signal: " + err.Error())
+	}
+	var s callState
+	for i := 0; i < n; i++ {
+		s.resp = append(s.resp, nil)
+	}
+	s.left = n
+	return Call{st: sync.NewMutex[callState](move s), sig: sg}
+}
+
+func (c *const Call) finish(i int, move r Resp) {
+	done := false
+	var slot ?Resp = move r
+	c.st.With(func(s *callState) {
+		if s.resp[i] == nil {
+			mem.Swap(&s.resp[i], &slot)
+			s.left--
+			done = s.left == 0
+		}
+	})
+	if done {
+		c.sig.Fire()
+	}
+}
+
+// wait returns the answers; those not in by the time limit are
+// CodeUnavailable.
+async func (c *const Call) wait(rt exec.Rt, limit time.Duration) Vec[Resp] {
+	sg := c.sig
+	_ = await future.Race[bool](async func() bool {
+		await sg.Wait(rt)
+		return true
+	}, async func() bool {
+		await rt.Sleep(limit)
+		return false
+	})
+	var out Vec[Resp]
+	c.st.With(func(s *callState) {
+		for i := 0; i < len(s.resp); i++ {
+			if r := mem.Take(&s.resp[i]); r != nil {
+				out = append(out, move r)
+			} else {
+				s.resp[i] = failed(CodeUnavailable)
+				out = append(out, failed(CodeUnavailable))
+			}
+		}
+	})
+	return move out
+}
+
+// Reply is where an answer goes.
+type Reply enum {
+	default None
+	Call   struct{ C Call; I int }
+	Remote struct{ Node string; ID uint64 }
+}
+
+// ---- wire forms ----
+
+func putReq(b *Vec[byte], r *const Req) {
+	switch x := r.(type) {
+	case Req.Pub:
+		b.push(1)
+		codec.PutU(b, uint64(len(*x)))
+		for i := 0; i < len(*x); i++ {
+			shard.PutPub(b, &(*x)[i])
+		}
+	case Req.Ops:
+		b.push(2)
+		codec.PutBool(b, x.Meta)
+		codec.PutBytes(b, x.Data[:])
+	case Req.Pull:
+		b.push(3)
+		codec.PutU(b, uint64(x.Sub))
+		codec.PutU(b, uint64(x.Max))
+		codec.PutI(b, x.AckMs)
+		codec.PutU(b, x.Owner)
+	case Req.Settle:
+		b.push(4)
+		codec.PutU(b, uint64(x.Sub))
+		b.push(x.Kind)
+		codec.PutI(b, x.Ms)
+		codec.PutU(b, uint64(len(x.Items)))
+		for _, it := range x.Items {
+			codec.PutU(b, it.Seq)
+			codec.PutU(b, it.Term)
+			codec.PutU(b, uint64(it.Lease))
+		}
+	case Req.Stat:
+		b.push(5)
+		codec.PutU(b, uint64(x.Sub))
+		b.push(x.What)
+		codec.PutStr(b, x.Tenant)
+		codec.PutU(b, uint64(x.Top))
+	case Req.Cool:
+		b.push(6)
+		codec.PutU(b, uint64(x.Sub))
+		codec.PutStr(b, x.Tenant)
+		codec.PutI(b, x.Ms)
+	}
+}
+
+func getReq(d *codec.Dec) ?Req {
+	switch d.B() {
+	case 1:
+		var v Vec[shard.Pub]
+		n := d.Count()
+		for i := 0; i < n && !d.Bad(); i++ {
+			_ = d.B() // the operation byte PutPub starts with
+			v = append(v, shard.GetPub(d))
+		}
+		return Req.Pub(move v)
+	case 2:
+		m := d.Bool()
+		return Req.Ops{Meta: m, Data: d.Bytes()}
+	case 3:
+		sub := uint32(d.U())
+		mx := d.Int()
+		ms := d.I()
+		return Req.Pull{Sub: sub, Max: mx, AckMs: ms, Owner: d.U()}
+	case 4:
+		sub := uint32(d.U())
+		kind := d.B()
+		ms := d.I()
+		var v Vec[AckItem]
+		n := d.Count()
+		for i := 0; i < n && !d.Bad(); i++ {
+			seq := d.U()
+			term := d.U()
+			v = append(v, AckItem{Seq: seq, Term: term, Lease: uint32(d.U())})
+		}
+		return Req.Settle{Sub: sub, Kind: kind, Ms: ms, Items: move v}
+	case 5:
+		sub := uint32(d.U())
+		what := d.B()
+		tenant := d.Str()
+		return Req.Stat{Sub: sub, What: what, Tenant: tenant, Top: d.Int()}
+	case 6:
+		sub := uint32(d.U())
+		tenant := d.Str()
+		return Req.Cool{Sub: sub, Tenant: tenant, Ms: d.I()}
+	}
+	return nil
+}
+
+func putResp(b *Vec[byte], r *const Resp) {
+	b.push(r.Code)
+	codec.PutStr(b, r.Err)
+	codec.PutU(b, uint64(len(r.Results)))
+	for _, x := range r.Results {
+		b.push(x.Code)
+		codec.PutU(b, x.Seq)
+		codec.PutU(b, uint64(x.N))
+	}
+	codec.PutU(b, uint64(len(r.Msgs)))
+	for i := 0; i < len(r.Msgs); i++ {
+		m := &r.Msgs[i]
+		codec.PutU(b, m.Seq)
+		codec.PutU(b, m.Term)
+		codec.PutU(b, uint64(m.Lease))
+		codec.PutU(b, uint64(m.Attempt))
+		codec.PutI(b, m.Pub)
+		codec.PutStr(b, m.Tenant)
+		codec.PutStr(b, m.Key)
+		codec.PutBytes(b, m.Body[:])
+		codec.PutStr(b, m.Endpoint)
+	}
+	codec.PutStr(b, r.Data)
+}
+
+func getResp(d *codec.Dec) Resp {
+	var r Resp
+	r.Code = d.B()
+	r.Err = d.Str()
+	n := d.Count()
+	for i := 0; i < n && !d.Bad(); i++ {
+		c := d.B()
+		seq := d.U()
+		r.Results = append(r.Results, shard.Result{Code: c, Seq: seq, N: d.Int()})
+	}
+	n = d.Count()
+	for i := 0; i < n && !d.Bad(); i++ {
+		var m Delivery
+		m.Seq = d.U()
+		m.Term = d.U()
+		m.Lease = uint32(d.U())
+		m.Attempt = uint32(d.U())
+		m.Pub = d.I()
+		m.Tenant = d.Str()
+		m.Key = d.Str()
+		m.Body = d.Bytes()
+		m.Endpoint = d.Str()
+		r.Msgs = append(r.Msgs, move m)
+	}
+	r.Data = d.Str()
+	return move r
+}

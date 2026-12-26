@@ -1,0 +1,697 @@
+package broker
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/binary"
+	"fmt"
+	"mem"
+	"net"
+	"os"
+	"path/filepath"
+	"queue"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"thread"
+	"time"
+
+	"github.com/qizhanchan/goc-leap/open-pkg/raft"
+
+	"github.com/qizhanchan/goc-queue/internal/codec"
+	"github.com/qizhanchan/goc-queue/internal/store"
+)
+
+// Nodes talk over one TCP connection per direction: a node only writes on
+// the connections it dialed and only reads on those dialed to it. All raft
+// groups share it, so a round of heartbeats of every group is one write.
+//
+// A connection starts with a hello (purpose, node, time, HMAC of them under
+// the cluster token) and then carries frames [u32 length][kind][body]. A
+// snapshot travels on a connection of its own, streamed file by file.
+
+const (
+	frameRaft   = 1 // raft messages of any groups
+	frameReq    = 2
+	frameResp   = 3
+	frameGossip = 4
+	frameDrop   = 5 // the receiver is no longer a member of a group
+
+	maxFrame    = 256 << 20
+	readPoll    = 300 * time.Millisecond
+	writeLimit  = 10 * time.Second
+	dialLimit   = 2 * time.Second
+	redialAfter = int64(200)
+	helloSkew   = int64(120_000)
+)
+
+type RaftMsg struct {
+	Group uint64
+	Msg   raft.Message
+}
+
+// Event is what reaches a worker.
+type Event enum {
+	Req         struct{ Group uint64; Req Req; Reply Reply }
+	Raft        Vec[RaftMsg]
+	Unreachable string
+	SnapSent    struct{ Group uint64; To string; OK bool }
+	SnapSaved   struct{ Group uint64; Index uint64; Size int; Retired Vec[uint32]; OK bool }
+	SnapIn      struct{ Group uint64; Msg raft.Message; Dir string }
+	Drop        uint64
+	Evacuate
+	Stop
+}
+
+type pend struct {
+	call Call
+	i    int
+	node string
+	at   int64
+}
+
+type peer struct {
+	addr string
+	q    queue.Queue[Vec[byte]]
+}
+
+// Net is a node's end of the cluster's connections: a handle.
+type Net struct {
+	sh      Shared
+	addr    string
+	token   string
+	inbox   sync.Ref[inboxes]
+	peers   sync.Mutex[map[string]peer]
+	pending sync.Mutex[map[uint64]pend]
+	next    sync.Ref[atomic.Uint64]
+	stopped sync.Ref[atomic.Bool]
+	lnStop  sync.Mutex[?net.Stopper]
+	tmp     string
+}
+
+type inboxes struct{ q Vec[queue.Queue[Event]] }
+
+func startNet(sh *const Shared, bind, advertise, token, tmp string, inbox sync.Ref[inboxes]) (Net, error) {
+	ln, err := net.Listen("tcp", bind)
+	if err != nil {
+		return _, err
+	}
+	addr := advertise
+	if addr == "" {
+		addr = ln.Addr()
+	}
+	sp, serr := ln.Stopper()
+	if serr != nil {
+		return _, serr
+	}
+	var z atomic.Uint64
+	var no atomic.Bool
+	n := Net{sh: *sh, addr: addr, token: token, inbox: inbox, peers: sync.NewMutex[map[string]peer](map[string]peer{}),
+		pending: sync.NewMutex[map[uint64]pend](map[uint64]pend{}), next: sync.NewRef(move z), stopped: sync.NewRef(move no),
+		lnStop: sync.NewMutex[?net.Stopper](sp), tmp: tmp}
+	me := n
+	h := thread.SpawnWith(move ln, move func(move l net.Listener) { me.accept(&l) })
+	h.Detach()
+	return n, nil
+}
+
+func (n *const Net) worker(group uint64) queue.Queue[Event] {
+	b := n.inbox.Get()
+	return b.q[int(group%uint64(len(b.q)))]
+}
+
+func (n *const Net) isStopped() bool { return n.stopped.Get().Load() }
+
+func (n *const Net) stop() {
+	n.stopped.Get().Store(true)
+	var sp ?net.Stopper
+	n.lnStop.With(func(s *?net.Stopper) { sp = *s })
+	if x := sp; x != nil {
+		x.Stop()
+	}
+	n.peers.With(func(m *map[string]peer) {
+		for _, p := range *m {
+			p.q.Close()
+		}
+		m.Clear()
+	})
+}
+
+// ---- sending ----
+
+func hello(purpose, node, addr, token string) Vec[byte] {
+	var b Vec[byte]
+	codec.PutStr(&b, purpose)
+	codec.PutStr(&b, node)
+	codec.PutStr(&b, addr)
+	codec.PutI(&b, nowMs())
+	mac := hmac.New(sha256.New, []const byte(token))
+	_, _ = mac.Write(b[:])
+	sum := mac.Sum(Vec[byte]{})
+	codec.PutBytes(&b, sum[:])
+	return move b
+}
+
+func checkHello(p []const byte, token string) (string, string, string, bool) {
+	d := codec.NewDec(p)
+	purpose := d.Str()
+	node := d.Str()
+	addr := d.Str()
+	at := d.I()
+	end := d.Off()
+	got := d.Bytes()
+	if !d.Done() {
+		return "", "", "", false
+	}
+	mac := hmac.New(sha256.New, []const byte(token))
+	_, _ = mac.Write(p[:end])
+	sum := mac.Sum(Vec[byte]{})
+	skew := nowMs() - at
+	return purpose, node, addr, hmac.Equal(sum[:], got[:]) && skew < helloSkew && skew > -helloSkew
+}
+
+func frame(kind byte) Vec[byte] {
+	var b Vec[byte]
+	b = append(b, 0, 0, 0, 0, kind)
+	return move b
+}
+
+func seal(b *Vec[byte]) { binary.LittleEndian.PutUint32((*b)[:4], uint32(len(*b)-4)) }
+
+// send queues a frame for a node; false when it cannot be queued.
+func (n *const Net) send(node string, move f Vec[byte]) bool {
+	if n.isStopped() {
+		return false
+	}
+	seal(&f)
+	addr := n.sh.addr(node)
+	if addr == "" {
+		return false
+	}
+	var q ?queue.Queue[Vec[byte]]
+	n.peers.With(func(m *map[string]peer) {
+		if p := &(*m)[node]; p != nil {
+			if p.addr == addr {
+				q = p.q
+				return
+			}
+			p.q.Close()
+		}
+		fresh := queue.New[Vec[byte]](4096)
+		(*m)[node] = peer{addr: addr, q: fresh}
+		q = fresh
+		me := *n
+		h := thread.Spawn(Box(move func() { me.sendLoop(node, addr, fresh) }))
+		h.Detach()
+	})
+	if x := q; x != nil {
+		return x.TrySend(move f) == nil
+	}
+	return false
+}
+
+func writeAll(c *net.Conn, b []const byte) error {
+	_ = c.SetWriteDeadline(time.Now().Add(writeLimit))
+	off := 0
+	for off < len(b) {
+		k, err := c.Write(b[off:])
+		if err != nil {
+			return err
+		}
+		off += k
+	}
+	return nil
+}
+
+func (n *const Net) dial(addr, purpose string) (net.Conn, error) {
+	c, err := net.DialTimeout("tcp", addr, dialLimit)
+	if err != nil {
+		return _, err
+	}
+	h := hello(purpose, n.sh.Self, n.addr, n.token)
+	var f Vec[byte]
+	codec.PutU32(&f, uint32(len(h)))
+	f = append(f, h[:]...)
+	if werr := writeAll(&c, f[:]); werr != nil {
+		return _, werr
+	}
+	return move c, nil
+}
+
+func (n *const Net) sendLoop(node, addr string, q queue.Queue[Vec[byte]]) {
+	var conn ?net.Conn
+	lastFail := int64(0)
+	for {
+		first := q.Recv()
+		if first == nil {
+			return
+		}
+		var buf Vec[byte] = move first
+		for len(buf) < 1<<20 {
+			more, ok := q.RecvTimeout(0)
+			if !ok || more == nil {
+				break
+			}
+			var m Vec[byte] = move more
+			buf = append(buf, m[:]...)
+		}
+		if conn == nil && nowMs()-lastFail >= redialAfter {
+			c, err := n.dial(addr, "peer")
+			if err == nil {
+				conn = move c
+			} else {
+				lastFail = nowMs()
+			}
+		}
+		ok := false
+		if conn != nil {
+			ok = writeAll(&conn, buf[:]) == nil
+			if !ok {
+				lastFail = nowMs()
+			}
+		}
+		if !ok {
+			conn = nil
+			n.lost(node)
+		}
+	}
+}
+
+// lost tells the workers and the callers that messages to a node are gone.
+func (n *const Net) lost(node string) {
+	b := n.inbox.Get()
+	for i := 0; i < len(b.q); i++ {
+		_ = b.q[i].TrySend(Event.Unreachable(node))
+	}
+	var gone Vec[pend]
+	n.pending.With(func(m *map[uint64]pend) {
+		var ids Vec[uint64]
+		for id, p := range *m {
+			if p.node == node {
+				ids = append(ids, id)
+			}
+		}
+		for _, id := range ids {
+			if p := m.Take(id); p != nil {
+				gone = append(gone, p)
+			}
+		}
+	})
+	for _, p := range gone {
+		p.call.finish(p.i, failed(CodeUnavailable))
+	}
+}
+
+// Ask sends a request to the group's leader, here or on another node.
+func (n *const Net) Ask(group uint64, move r Req, c Call, i int) {
+	n.askNode(n.sh.Leader(group).Node, group, move r, c, i)
+}
+
+func (n *const Net) askNode(node string, group uint64, move r Req, c Call, i int) {
+	if node == "" {
+		c.finish(i, failed(CodeNotLeader))
+		return
+	}
+	if node == n.sh.Self {
+		if n.worker(group).TrySend(Event.Req{Group: group, Req: move r, Reply: Reply.Call{C: c, I: i}}) != nil {
+			c.finish(i, failed(CodeBusy))
+		}
+		return
+	}
+	id := n.next.Get().Add(1)
+	now := nowMs()
+	n.pending.With(func(m *map[uint64]pend) {
+		(*m)[id] = pend{call: c, i: i, node: node, at: now}
+		if id&1023 == 0 {
+			// Answers that never came: their callers timed out long ago.
+			var old Vec[uint64]
+			for k, p := range *m {
+				if now-p.at > 120_000 {
+					old = append(old, k)
+				}
+			}
+			for _, k := range old {
+				delete(*m, k)
+			}
+		}
+	})
+	f := frame(frameReq)
+	codec.PutU(&f, id)
+	codec.PutU(&f, group)
+	putReq(&f, &r)
+	if len(f) > maxFrame || !n.send(node, move f) {
+		n.pending.With(func(m *map[uint64]pend) { delete(*m, id) })
+		c.finish(i, failed(CodeUnavailable))
+	}
+}
+
+// answer delivers a response to whoever asked.
+func (n *const Net) answer(to Reply, move r Resp) {
+	switch x := to.(type) {
+	case Reply.Call:
+		x.C.finish(x.I, move r)
+	case Reply.Remote:
+		f := frame(frameResp)
+		codec.PutU(&f, x.ID)
+		putResp(&f, &r)
+		_ = n.send(x.Node, move f)
+	default:
+	}
+}
+
+// ---- receiving ----
+
+func (n *const Net) accept(ln *net.Listener) {
+	for !n.isStopped() {
+		c, err := ln.Accept()
+		if err != nil {
+			if n.isStopped() {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		me := *n
+		h := thread.SpawnWith(move c, move func(move conn net.Conn) { me.read(&conn) })
+		h.Detach()
+	}
+}
+
+type reader struct {
+	buf Vec[byte]
+	off int
+}
+
+// need makes sure k bytes are buffered; false when the connection ended.
+func (r *reader) need(n *const Net, c *net.Conn, k int, chunk []byte) bool {
+	for len(r.buf)-r.off < k {
+		if n.isStopped() {
+			return false
+		}
+		if r.off > 0 && (r.off == len(r.buf) || r.off > 1<<20) {
+			var rest Vec[byte]
+			rest = append(rest, r.buf[r.off:]...)
+			r.buf = move rest
+			r.off = 0
+		}
+		_ = c.SetReadDeadline(time.Now().Add(readPoll))
+		got, err := c.Read(chunk)
+		r.buf = append(r.buf, chunk[:got]...)
+		if err != nil && !os.IsTimeout(err) {
+			return false
+		}
+	}
+	return true
+}
+
+func (n *const Net) read(c *net.Conn) {
+	chunk := make(Vec[byte], 256<<10)
+	var r reader
+	purpose, node := "", ""
+	for {
+		if !r.need(n, c, 4, chunk[:]) {
+			return
+		}
+		size := int(binary.LittleEndian.Uint32(r.buf[r.off:]))
+		if size > maxFrame || (node == "" && size > 4096) || size == 0 {
+			return
+		}
+		if !r.need(n, c, 4+size, chunk[:]) {
+			return
+		}
+		from := r.off + 4
+		r.off += 4 + size
+		if node == "" {
+			ok := false
+			addr := ""
+			purpose, node, addr, ok = checkHello(r.buf[from:from+size], n.token)
+			if !ok || node == "" {
+				fmt.Println("refused a connection with a bad cluster token")
+				return
+			}
+			if n.sh.addr(node) == "" {
+				n.sh.setAddr(node, addr) // a node that is joining: how to answer it
+			}
+			if purpose == "snapshot" {
+				n.receiveSnapshot(c, &r, node, chunk[:])
+				return
+			}
+			continue
+		}
+		if n.sh.isCut(node) {
+			continue
+		}
+		n.sh.heard(node)
+		if !n.handle(node, r.buf[from:from+size]) {
+			return
+		}
+	}
+}
+
+func (n *const Net) handle(node string, p []const byte) bool {
+	d := codec.NewDec(p)
+	switch d.B() {
+	case frameRaft:
+		b := n.inbox.Get()
+		var per Vec[Vec[RaftMsg]]
+		for i := 0; i < len(b.q); i++ {
+			per = append(per, Vec[RaftMsg]{})
+		}
+		for d.More() {
+			g := d.U()
+			raw := d.Bytes()
+			m, err := raft.DecodeMessage(raw[:])
+			if err != nil {
+				return false
+			}
+			w := int(g % uint64(len(b.q)))
+			per[w] = append(per[w], RaftMsg{Group: g, Msg: move m})
+		}
+		for i := 0; i < len(per); i++ {
+			if len(per[i]) > 0 {
+				// A full inbox drops them, as a lossy network would.
+				_ = b.q[i].TrySend(Event.Raft(mem.Take(&per[i])))
+			}
+		}
+	case frameReq:
+		id := d.U()
+		g := d.U()
+		r := getReq(&d)
+		if r == nil || d.Bad() {
+			return false
+		}
+		to := Reply.Remote{Node: node, ID: id}
+		if n.worker(g).TrySend(Event.Req{Group: g, Req: move r, Reply: to}) != nil {
+			n.answer(to, failed(CodeBusy))
+		}
+	case frameResp:
+		id := d.U()
+		r := getResp(&d)
+		if d.Bad() {
+			return false
+		}
+		var p0 ?pend
+		n.pending.With(func(m *map[uint64]pend) { p0 = m.Take(id) })
+		if x := p0; x != nil {
+			x.call.finish(x.i, move r)
+		}
+	case frameGossip:
+		k := d.Count()
+		for i := 0; i < k && !d.Bad(); i++ {
+			g := d.U()
+			term := d.U()
+			n.sh.setLeader(g, LeaderInfo{Node: node, Term: term, Cfg: d.U()})
+		}
+		var us Vec[Avail]
+		k = d.Count()
+		for i := 0; i < k && !d.Bad(); i++ {
+			sub := uint32(d.U())
+			sh := d.U()
+			w := d.I()
+			us = append(us, Avail{Sub: sub, Shard: sh, Weight: w, N: d.Int()})
+		}
+		var cs Vec[uint64]
+		k = d.Count()
+		for i := 0; i < k && !d.Bad(); i++ {
+			cs.push(d.U())
+		}
+		if len(us) > 0 {
+			n.sh.Hub.Update(us[:])
+		}
+		if len(cs) > 0 {
+			n.sh.Hub.Credit(cs[:])
+		}
+	case frameDrop:
+		g := d.U()
+		_ = n.worker(g).TrySend(Event.Drop(g))
+	default:
+		return false
+	}
+	return !d.Bad()
+}
+
+// ---- snapshots ----
+
+// Export is a snapshot ready to stream: the index, and hard links to the
+// segments it names (which the shard may delete meanwhile).
+type Export struct {
+	Group uint64
+	To    string
+	Head  Vec[byte] // the raft message, without its data
+	Blob  Vec[byte]
+	Dir   string
+	Files Vec[uint32]
+	Sizes Vec[int64]
+}
+
+func (n *const Net) sendSnapshot(move x Export) {
+	me := *n
+	h := thread.SpawnWith(move x, move func(move e Export) {
+		err := me.stream(&e)
+		if e.Dir != "" {
+			_ = os.RemoveAll(e.Dir)
+		}
+		if err != nil {
+			fmt.Println("snapshot of group", e.Group, "to", e.To, "failed:", err.Error())
+		}
+		_ = me.worker(e.Group).TrySend(Event.SnapSent{Group: e.Group, To: e.To, OK: err == nil})
+	})
+	h.Detach()
+}
+
+func (n *const Net) stream(e *Export) error {
+	addr := n.sh.addr(e.To)
+	if addr == "" {
+		return fmt.Errorf("no address for %s", e.To)
+	}
+	c, err := n.dial(addr, "snapshot")
+	if err != nil {
+		return err
+	}
+	var h Vec[byte]
+	codec.PutU(&h, e.Group)
+	codec.PutBytes(&h, e.Head[:])
+	codec.PutU(&h, uint64(len(e.Blob)))
+	codec.PutU(&h, uint64(len(e.Files)))
+	for i := 0; i < len(e.Files); i++ {
+		codec.PutU(&h, uint64(e.Files[i]))
+		codec.PutU(&h, uint64(e.Sizes[i]))
+	}
+	var f Vec[byte]
+	codec.PutU32(&f, uint32(len(h)))
+	f = append(f, h[:]...)
+	if werr := writeAll(&c, f[:]); werr != nil {
+		return werr
+	}
+	if werr := writeAll(&c, e.Blob[:]); werr != nil {
+		return werr
+	}
+	buf := make(Vec[byte], 1<<20)
+	for i := 0; i < len(e.Files); i++ {
+		file, oerr := os.Open(store.Path(e.Dir, e.Files[i]))
+		if oerr != nil {
+			return oerr
+		}
+		left := e.Sizes[i]
+		for left > 0 {
+			want := int64(len(buf))
+			if want > left {
+				want = left
+			}
+			got, rerr := file.Read(buf[:int(want)])
+			if got == 0 {
+				return fmt.Errorf("segment %d ended early: %v", e.Files[i], rerr)
+			}
+			if werr := writeAll(&c, buf[:got]); werr != nil {
+				return werr
+			}
+			left -= int64(got)
+		}
+	}
+	// The receiver answers one byte once everything is on its disk.
+	var one [1]byte
+	_ = c.SetReadDeadline(time.Now().Add(60 * time.Second))
+	if k, rerr := c.Read(one[:]); k != 1 {
+		return fmt.Errorf("not confirmed: %v", rerr)
+	}
+	return nil
+}
+
+func (n *const Net) receiveSnapshot(c *net.Conn, r *reader, node string, chunk []byte) {
+	if !r.need(n, c, 4, chunk) {
+		return
+	}
+	size := int(binary.LittleEndian.Uint32(r.buf[r.off:]))
+	if size > maxFrame || !r.need(n, c, 4+size, chunk) {
+		return
+	}
+	d := codec.NewDec(r.buf[r.off+4 : r.off+4+size])
+	group := d.U()
+	head := d.Bytes()
+	blobLen := d.U()
+	var files Vec[uint32]
+	var sizes Vec[int64]
+	k := d.Count()
+	for i := 0; i < k && !d.Bad(); i++ {
+		files.push(uint32(d.U()))
+		sizes.push(int64(d.U()))
+	}
+	ok := d.Done()
+	r.off += 4 + size
+	m, derr := raft.DecodeMessage(head[:])
+	if !ok || derr != nil {
+		return
+	}
+	dir := filepath.Join(n.tmp, fmt.Sprintf("in-%d-%d", group, n.next.Get().Add(1)))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	good := n.receiveFile(c, r, filepath.Join(dir, "index"), int64(blobLen), chunk)
+	for i := 0; i < len(files) && good; i++ {
+		good = n.receiveFile(c, r, store.Path(dir, files[i]), sizes[i], chunk)
+	}
+	if good {
+		good = n.worker(group).TrySend(Event.SnapIn{Group: group, Msg: move m, Dir: dir}) == nil
+	}
+	if !good {
+		_ = os.RemoveAll(dir)
+		return
+	}
+	_ = writeAll(c, []const byte{1})
+}
+
+func (n *const Net) receiveFile(c *net.Conn, r *reader, path string, size int64, chunk []byte) bool {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return false
+	}
+	left := size
+	for left > 0 {
+		if !r.need(n, c, 1, chunk) {
+			return false
+		}
+		k := int64(len(r.buf) - r.off)
+		if k > left {
+			k = left
+		}
+		if _, werr := f.Write(r.buf[r.off : r.off+int(k)]); werr != nil {
+			return false
+		}
+		r.off += int(k)
+		left -= k
+	}
+	return f.Sync() == nil
+}
+
+// clearTmp removes what an earlier run left half done.
+func clearTmp(dir string) error {
+	if ents, err := os.ReadDir(dir); err == nil {
+		for _, e := range ents {
+			name := e.Name()
+			if strings.HasPrefix(name, "in-") || strings.HasPrefix(name, "out-") {
+				_ = os.RemoveAll(filepath.Join(dir, name))
+			}
+		}
+	}
+	return os.MkdirAll(dir, 0o755)
+}

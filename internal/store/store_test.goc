@@ -1,0 +1,65 @@
+package store
+
+import (
+	"fmt"
+	"testing"
+)
+
+func TestAppendReadReopen(t *testing.T) {
+	dir := t.TempDir()
+	var locs Vec[Loc]
+	var cur uint32
+	var off int64
+	{
+		s, err := Open(dir, 1000, 0, 0)
+		if err != nil {
+			t.Fatalf("%v", err)
+		}
+		for i := 0; i < 100; i++ {
+			l, aerr := s.Append(uint64(i), []const byte(fmt.Sprintf("message-%d", i)))
+			if aerr != nil {
+				t.Fatalf("%v", aerr)
+			}
+			locs = append(locs, l)
+			b, rerr := s.Read(l) // still buffered
+			if rerr != nil || string(b[:]) != fmt.Sprintf("message-%d", i) {
+				t.Fatalf("read back %d: %v", i, rerr)
+			}
+		}
+		m, merr := s.Mark()
+		if merr != nil {
+			t.Fatalf("%v", merr)
+		}
+		cur, off = m.Cur, m.Off
+		_, _ = s.Append(1000, []const byte("after the snapshot"))
+		_ = s.Flush()
+	}
+	s, err := Open(dir, 1000, cur, off)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	for i := 0; i < 100; i++ {
+		if !s.Adopt(locs[i]) {
+			t.Fatalf("adopt %d", i)
+		}
+		b, rerr := s.Read(locs[i])
+		if rerr != nil || string(b[:]) != fmt.Sprintf("message-%d", i) {
+			t.Fatalf("reopen %d: %v", i, rerr)
+		}
+	}
+	n := s.Segments()
+	for i := 0; i < 60; i++ {
+		s.Free(locs[i])
+	}
+	m, _ := s.Mark()
+	if len(m.Retired) == 0 {
+		t.Fatalf("nothing retired")
+	}
+	s.Delete(m.Retired[:])
+	if s.Segments() >= n {
+		t.Fatalf("segments stay: %d", s.Segments())
+	}
+	if b, rerr := s.Read(locs[99]); rerr != nil || string(b[:]) != "message-99" {
+		t.Fatalf("%v", rerr)
+	}
+}

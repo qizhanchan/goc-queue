@@ -1,0 +1,1383 @@
+package broker
+
+import (
+	"encoding/binary"
+	"fmt"
+	"hash/crc32"
+	"mem"
+	"os"
+	"path/filepath"
+	"queue"
+	"slices"
+	"strconv"
+	"strings"
+	"thread"
+	"time"
+
+	"github.com/qizhanchan/goc-leap/open-pkg/raft"
+
+	"github.com/qizhanchan/goc-queue/internal/codec"
+	"github.com/qizhanchan/goc-queue/internal/meta"
+	"github.com/qizhanchan/goc-queue/internal/shard"
+	"github.com/qizhanchan/goc-queue/internal/store"
+	"github.com/qizhanchan/goc-queue/internal/wal"
+)
+
+// A worker is one thread that owns some of the node's raft groups outright:
+// their raft cores, state machines and schedulers, and one write-ahead log
+// for all of them. Everything reaches it through its inbox, so nothing in it
+// needs a lock. A round of its loop takes what is in the inbox, lets the
+// groups append entries, writes and fsyncs them once, sends the messages,
+// applies what committed, and tells the hubs what became available.
+
+const (
+	tickMs        = int64(100)
+	electionTicks = 10
+	inboxSize     = 8192
+	roundEvents   = 2048
+	entryBytes    = 1 << 20 // an entry is proposed once it is this big
+	outFrame      = 4 << 20
+	snapLogBytes  = 8 << 20
+	snapEntries   = 100_000
+	idleLogBytes  = 256 << 10 // a quiet group still lets go of a log this big,
+	idleSaveMs    = int64(15_000)
+	trailingBytes = 4 << 20
+	metaGroup     = uint64(0)
+	maxSegments   = 6
+)
+
+type batch struct {
+	term    uint64
+	waiters Vec[waiter]
+}
+
+type entrySize struct {
+	index uint64
+	bytes int
+}
+
+type Group struct {
+	id     uint64
+	core   raft.Core
+	part   ?Part // nil for the meta group
+	dir    string
+	dataN  uint64 // which data-<n> directory is current
+	leader bool
+	ready  bool // leading, with every entry of earlier terms applied
+	lead   raft.ServerID
+	since  int64 // when it became leader
+	// inflight are proposals waiting to commit, by entry index.
+	inflight  map[uint64]batch
+	snapIndex uint64 // covered by the snapshot on disk
+	snapBusy  bool
+	snapSize  int
+	savedAt   int64
+	logBytes  int
+	entries   int
+	sizes     Vec[entrySize]
+	exports   map[string]bool
+}
+
+type Worker struct {
+	idx    int
+	opt    Options
+	net    Net
+	sh     Shared
+	inbox  queue.Queue[Event]
+	groups map[uint64]Group
+	log    wal.WAL
+	out    map[string]Vec[byte]
+	ticked int64
+	housed int64
+	shown  int64
+	told   map[uint64]LeaderInfo
+	stored int // messages in this worker's shards, as of the last report
+	fail   bool
+	debug  bool // GQ_DEBUG: report leadership changes and slow rounds
+	syncUs int64
+	// late are the answers of this round's commits. They go out after the
+	// hubs heard the news, so whoever published can pull at once.
+	late Vec[struct{ To Reply; R Resp }]
+}
+
+// Options configure a node.
+type Options struct {
+	ID        string
+	Dir       string
+	Bind      string // node-to-node listener
+	Advertise string // what other nodes dial, "" = the bound address
+	HTTP      string // what clients dial, told to the other nodes
+	Token     string // shared by the cluster's nodes
+	// Peers are the founding nodes ("id" -> address), the node itself
+	// included. Empty with Join set for a node that joins later.
+	Peers    Vec[meta.Node]
+	Join     string
+	Shards   int
+	Replicas int
+	Workers  int
+	// MaxMessages is how many messages each worker keeps the index of in
+	// memory before it refuses more (Start is given the node's total).
+	MaxMessages int
+	// SegmentBytes and LogBytes override the file sizes (tests).
+	SegmentBytes int64
+	LogBytes     int64
+}
+
+func groupDir(dir string, g uint64) string {
+	return filepath.Join(dir, "groups", strconv.FormatUint(g, 10))
+}
+
+func dataDir(dir string, n uint64) string {
+	return filepath.Join(dir, "data-"+strconv.FormatUint(n, 10))
+}
+
+// ---- snapshot files ----
+
+type snapFile struct {
+	meta  raft.SnapshotMeta
+	dataN uint64
+	blob  Vec[byte]
+}
+
+func encodeSnap(m *const raft.SnapshotMeta, dataN uint64, blob []const byte) Vec[byte] {
+	var b Vec[byte]
+	codec.PutU(&b, m.Index)
+	codec.PutU(&b, m.Term)
+	codec.PutU(&b, m.ConfigurationIndex)
+	conf := raft.EncodeConfiguration(&m.Configuration)
+	codec.PutBytes(&b, conf[:])
+	codec.PutU(&b, dataN)
+	codec.PutU(&b, uint64(len(blob)))
+	b = append(b, blob...)
+	codec.PutU32(&b, crc32.ChecksumIEEE(b[:]))
+	return move b
+}
+
+func readSnap(path string) (?snapFile, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	n := len(data) - 4
+	if n < 0 || crc32.ChecksumIEEE(data[:n]) != binary.LittleEndian.Uint32(data[n:]) {
+		return nil, fmt.Errorf("damaged snapshot %s", path)
+	}
+	d := codec.NewDec(data[:n])
+	var s snapFile
+	s.meta.Index = d.U()
+	s.meta.Term = d.U()
+	s.meta.ConfigurationIndex = d.U()
+	raw := d.Bytes()
+	conf, cerr := raft.DecodeConfiguration(raw[:])
+	if cerr != nil {
+		return nil, cerr
+	}
+	s.meta.Configuration = move conf
+	s.dataN = d.U()
+	s.blob = d.Bytes()
+	if !d.Done() {
+		return nil, fmt.Errorf("damaged snapshot %s", path)
+	}
+	return move s, nil
+}
+
+// ---- opening ----
+
+func newWorker(idx int, opt *const Options, workers int, sh *const Shared, n *const Net, inbox queue.Queue[Event]) (Worker, map[uint64]wal.GroupLog, error) {
+	l, logs, err := wal.Open(filepath.Join(opt.Dir, fmt.Sprintf("wal-%d", idx)), opt.LogBytes)
+	if err != nil {
+		return _, _, err
+	}
+	o := Options{ID: opt.ID, Dir: opt.Dir, Token: opt.Token, Replicas: opt.Replicas, SegmentBytes: opt.SegmentBytes, MaxMessages: opt.MaxMessages}
+	if o.MaxMessages <= 0 {
+		o.MaxMessages = 20_000_000
+	}
+	o.MaxMessages = max(1, o.MaxMessages/workers)
+	return Worker{idx: idx, opt: move o, net: *n, sh: *sh, inbox: inbox, log: move l, debug: os.Getenv("GQ_DEBUG") != ""}, move logs, nil
+}
+
+func (w *Worker) coreConfig(g uint64) raft.CoreConfig {
+	return raft.CoreConfig{ID: raft.ServerID(w.opt.ID), ElectionTick: electionTicks, HeartbeatTick: 1, MaxEntriesPerMsg: 8, MaxInflight: 64,
+		PreVote: true, CheckQuorum: true, Seed: g*7919 + uint64(nowMs())}
+}
+
+// open brings a group back from its snapshot and log; one never seen before
+// starts empty and waits for a leader to send it everything.
+func (w *Worker) open(g uint64, move lg ?wal.GroupLog) error {
+	dir := groupDir(w.opt.Dir, g)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := readSnap(filepath.Join(dir, "snap"))
+	if err != nil {
+		return err
+	}
+	var cs raft.CoreState
+	dataN := uint64(1)
+	var part ?Part
+	size := 0
+	if f != nil {
+		var s snapFile = move f
+		dataN = s.dataN
+		size = len(s.blob)
+		if g == metaGroup {
+			m, merr := meta.Restore(s.blob[:])
+			if merr != nil {
+				return merr
+			}
+			var slot ?meta.State = move m
+			w.sh.Meta.With(func(x *meta.State) {
+				if y := mem.Take(&slot); y != nil {
+					*x = move y
+				}
+			})
+			w.sh.learn()
+		} else {
+			st, serr := shard.Restore(s.blob[:], dataDir(dir, dataN), w.opt.SegmentBytes)
+			if serr != nil {
+				return serr
+			}
+			part = newPart(g, move st)
+		}
+		cs.Snapshot = move s.meta
+	} else if g != metaGroup {
+		_ = os.RemoveAll(dataDir(dir, dataN))
+		st, serr := shard.New(dataDir(dir, dataN), w.opt.SegmentBytes)
+		if serr != nil {
+			return serr
+		}
+		part = newPart(g, move st)
+	}
+	// Data directories an interrupted snapshot install left.
+	if ents, derr := os.ReadDir(dir); derr == nil {
+		for _, e := range ents {
+			if strings.HasPrefix(e.Name(), "data-") && e.Name() != "data-"+strconv.FormatUint(dataN, 10) {
+				_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+			}
+		}
+	}
+	snapIndex := cs.Snapshot.Index
+	if lg != nil {
+		var l wal.GroupLog = move lg
+		cs.Hard = l.Hard
+		slices.Reverse(l.Entries[:])
+		for len(l.Entries) > 0 {
+			e := l.Entries.Pop() ?? panic("entries")
+			if e.Index <= snapIndex {
+				continue
+			}
+			if e.Index != snapIndex+uint64(len(cs.Entries))+1 {
+				return fmt.Errorf("group %d: the log starts at %d, the snapshot ends at %d", g, e.Index, snapIndex)
+			}
+			cs.Entries = append(cs.Entries, move e)
+		}
+	}
+	if cs.Hard.Term < cs.Snapshot.Term {
+		cs.Hard.Term = cs.Snapshot.Term // a founding snapshot comes without a vote
+	}
+	sole := cs.Snapshot.Configuration.Voters() == 1 && cs.Snapshot.Configuration.IsVoter(raft.ServerID(w.opt.ID))
+	gr := Group{id: g, core: raft.NewCore(w.coreConfig(g), move cs), part: move part, dir: dir, dataN: dataN, snapIndex: snapIndex, snapSize: size}
+	if sole {
+		gr.core.Campaign() // nobody to wait for
+	}
+	w.groups[g] = move gr
+	return nil
+}
+
+// ---- the loop ----
+
+func (w *Worker) run() {
+	w.ticked = nowMs()
+	for {
+		var timers = w.timersSoon()
+		first, ok := w.inbox.RecvTimeout(time.Duration(timers) * time.Millisecond)
+		stop := false
+		t0 := time.Now()
+		n := 0
+		if ok {
+			if e := move first; e != nil {
+				stop = w.handle(move e)
+				for k := 0; k < roundEvents && !stop; k++ {
+					x, more := w.inbox.RecvTimeout(0)
+					if !more {
+						break
+					}
+					if y := move x; y != nil {
+						n++
+						stop = w.handle(move y)
+					}
+				}
+			}
+		}
+		now := nowMs()
+		t1 := time.Now()
+		w.tick(now)
+		t2 := time.Now()
+		if !w.advance() || w.fail {
+			fmt.Println("worker", w.idx, "stopped: storage failure")
+			os.Exit(1)
+		}
+		t3 := time.Now()
+		w.publishNews(now)
+		for i := 0; i < len(w.late); i++ {
+			w.net.answer(w.late[i].To, mem.Take(&w.late[i].R))
+		}
+		w.late.Clear()
+		if w.debug {
+			if d := time.Since(t0); d > 15*time.Millisecond {
+				fmt.Println("slow round: events", n, "handle", t1.Sub(t0).Milliseconds(), "tick", t2.Sub(t1).Milliseconds(), "advance", t3.Sub(t2).Milliseconds(), "news", time.Since(t3).Milliseconds(), "sync", w.syncUs/1000)
+			}
+			w.syncUs = 0
+		}
+		if stop {
+			_ = w.log.Flush()
+			return
+		}
+	}
+}
+
+// timersSoon is how long the loop may sleep (ms).
+func (w *const Worker) timersSoon() int64 {
+	now := nowMs()
+	d := w.ticked + tickMs - now
+	for _, g := range w.groups {
+		if !g.ready {
+			continue
+		}
+		if g.part != nil {
+			if at := g.part.nextTimer(); at != 0 && at-now < d {
+				d = at - now
+			}
+		}
+	}
+	if d < 1 {
+		return 1
+	}
+	return d
+}
+
+func (w *const Worker) ids() Vec[uint64] {
+	var out Vec[uint64]
+	for g, _ := range w.groups {
+		out = append(out, g)
+	}
+	return move out
+}
+
+func (w *Worker) handle(move e Event) bool {
+	switch x := (move e).(type) {
+	case Event.Req:
+		w.request(x.Group, move x.Req, x.Reply)
+	case Event.Raft:
+		slices.Reverse(x[:])
+		for len(x) > 0 {
+			m := x.Pop() ?? panic("raft")
+			w.step(m.Group, move m.Msg)
+		}
+	case Event.Unreachable:
+		for _, g := range w.ids() {
+			if gr := &w.groups[g]; gr != nil {
+				gr.core.ReportUnreachable(raft.ServerID(x))
+			}
+		}
+	case Event.SnapSent:
+		if gr := &w.groups[x.Group]; gr != nil {
+			delete(gr.exports, x.To)
+			gr.core.ReportSnapshot(raft.ServerID(x.To), x.OK)
+		}
+	case Event.SnapSaved:
+		w.saved(x.Group, x.Index, x.Size, x.Retired[:], x.OK)
+	case Event.SnapIn:
+		w.snapIn(x.Group, move x.Msg, x.Dir)
+	case Event.Drop:
+		w.leaveGroup(x)
+	case Event.Evacuate:
+		for _, g := range w.ids() {
+			w.handOver(g, "")
+		}
+	case Event.Stop:
+		return true
+	}
+	return false
+}
+
+func (w *Worker) step(g uint64, move m raft.Message) {
+	if &w.groups[g] == nil {
+		// A leader put a replica here. (Votes are not a reason to exist.)
+		if m.Type != raft.MsgApp && m.Type != raft.MsgSnap && m.Type != raft.MsgHeartbeat {
+			return
+		}
+		if err := w.open(g, nil); err != nil {
+			fmt.Println("group", g, ":", err.Error())
+			return
+		}
+	}
+	stranger := ""
+	if gr := &w.groups[g]; gr != nil {
+		if gr.leader && (m.Type == raft.MsgPreVote || m.Type == raft.MsgVote) {
+			conf, _ := gr.core.CommittedConfiguration()
+			known := false
+			for _, s := range conf.Servers {
+				known = known || s.ID == m.From
+			}
+			if !known {
+				stranger = string(m.From)
+			}
+		}
+		if stranger == "" {
+			gr.core.Step(move m)
+		}
+	}
+	if stranger != "" {
+		f := frame(frameDrop)
+		codec.PutU(&f, g)
+		_ = w.net.send(stranger, move f)
+	}
+}
+
+func (w *Worker) request(g uint64, move r Req, reply Reply) {
+	gr := &w.groups[g]
+	if gr == nil {
+		w.net.answer(reply, failed(CodeNotLeader))
+		return
+	}
+	if !gr.ready || gr.core.LeadTransferee() != "" {
+		// Err is where to ask instead, for a node that joins and knows nobody.
+		w.net.answer(reply, Resp{Code: CodeNotLeader, Err: w.sh.addr(string(gr.core.Lead()))})
+		return
+	}
+	if gr.part != nil {
+		p := &gr.part
+		switch x := (move r).(type) {
+		case Req.Pub:
+			p.publish(x, reply, w.stored < w.opt.MaxMessages)
+		case Req.Ops:
+			p.ops = append(p.ops, x.Data[:]...)
+			p.nops++
+			p.waiters = append(p.waiters, waiter{reply: reply, ops: 1})
+		case Req.Pull:
+			resp := p.pull(x.Sub, x.Max, x.AckMs, x.Owner, &w.sh.Count)
+			w.net.answer(reply, move resp)
+		case Req.Settle:
+			if resp := p.settle(x.Sub, x.Kind, x.Ms, x.Items[:], reply); resp != nil {
+				w.net.answer(reply, move resp)
+			}
+		case Req.Stat:
+			resp := p.stat(x.Sub, x.What, x.Tenant, x.Top)
+			w.net.answer(reply, move resp)
+		case Req.Cool:
+			if s := &p.scheds[x.Sub]; s != nil {
+				s.Cool(x.Tenant, nowMs()+x.Ms)
+			}
+			w.net.answer(reply, Resp{})
+		}
+		if len(p.ops) >= entryBytes {
+			w.propose(g)
+		}
+		return
+	}
+	switch x := (move r).(type) {
+	case Req.Ops:
+		if idx, term, err := gr.core.Propose(raft.LogCommand, move x.Data); err == nil {
+			var ws Vec[waiter]
+			ws = append(ws, waiter{reply: reply, ops: 1})
+			gr.inflight[idx] = batch{term: term, waiters: move ws}
+		} else {
+			w.net.answer(reply, failed(CodeNotLeader))
+		}
+	default:
+		w.net.answer(reply, Resp{Code: CodeRefused, Err: "not a shard"})
+	}
+}
+
+// propose turns the operations gathered for a shard into one entry.
+func (w *Worker) propose(g uint64) {
+	var refused Vec[waiter]
+	if gr := &w.groups[g]; gr != nil {
+		if gr.part != nil {
+			p := &gr.part
+			if len(p.waiters) == 0 {
+				return
+			}
+			ws := mem.Take(&p.waiters)
+			ops := mem.Take(&p.ops)
+			n := p.nops
+			at := p.now()
+			p.nops = 0
+			if n == 0 {
+				// Everything was answered without replication.
+				refused = move ws
+			} else {
+				data := shard.Entry(at)
+				data = append(data, ops[:]...)
+				if idx, term, err := gr.core.Propose(raft.LogCommand, move data); err == nil {
+					gr.inflight[idx] = batch{term: term, waiters: move ws}
+				} else {
+					for i := 0; i < len(ws); i++ {
+						if s := &gr.part.scheds[ws[i].sub]; s != nil {
+							for _, seq := range ws[i].settled {
+								s.Unsettle(seq)
+							}
+						}
+						ws[i].pre.Clear()
+						ws[i].ops = -1
+					}
+					refused = move ws
+				}
+			}
+		}
+	}
+	for i := 0; i < len(refused); i++ {
+		if refused[i].ops < 0 {
+			w.net.answer(refused[i].reply, failed(CodeNotLeader))
+		} else {
+			w.net.answer(refused[i].reply, Resp{Results: mem.Take(&refused[i].pre)})
+		}
+	}
+}
+
+// advance does what the raft cores ask until they are quiet. False on a
+// storage failure.
+func (w *Worker) advance() bool {
+	ids := w.ids()
+	for round := 0; round < 100; round++ {
+		var work Vec[struct{ G uint64; R raft.Ready }]
+		for _, g := range ids {
+			w.propose(g)
+			if gr := &w.groups[g]; gr != nil {
+				if !gr.core.HasReady() {
+					continue
+				}
+				rd := gr.core.Ready()
+				if rd.Snapshot != nil {
+					w.log.Reset(g, rd.Snapshot.Meta.Index)
+				}
+				if rd.HardStateChanged {
+					w.log.Hard(g, &rd.HardState)
+				}
+				w.log.Append(g, rd.Entries[:])
+				for i := 0; i < len(rd.Entries); i++ {
+					e := &rd.Entries[i]
+					n := len(e.Data) + 32
+					gr.sizes = append(gr.sizes, entrySize{index: e.Index, bytes: n})
+					gr.logBytes += n
+					gr.entries++
+				}
+				work = append(work, struct{ G uint64; R raft.Ready }{G: g, R: move rd})
+			}
+		}
+		if len(work) == 0 {
+			break
+		}
+		// A received snapshot is installed before the log says so.
+		for i := 0; i < len(work); i++ {
+			if s := mem.Take(&work[i].R.Snapshot); s != nil {
+				if !w.install(work[i].G, move s) {
+					return false
+				}
+			}
+		}
+		before := w.log.Bytes
+		if w.log.Pending() {
+			at := time.Now()
+			err := w.log.Flush()
+			w.syncUs += time.Since(at).Microseconds()
+			if err != nil {
+				fmt.Println("wal:", err.Error())
+				return false
+			}
+			_ = w.sh.Count.Syncs.Get().Add(1)
+			_ = w.sh.Count.WalBytes.Get().Add(w.log.Bytes - before)
+		}
+		// Messages go out only now that what they promise is on disk.
+		var snaps Vec[struct{ G uint64; M raft.Message }]
+		for i := 0; i < len(work); i++ {
+			g := work[i].G
+			msgs := mem.Take(&work[i].R.Messages)
+			slices.Reverse(msgs[:])
+			for len(msgs) > 0 {
+				m := msgs.Pop() ?? panic("msgs")
+				if m.Type == raft.MsgSnap {
+					snaps = append(snaps, struct{ G uint64; M raft.Message }{G: g, M: move m})
+				} else {
+					w.mail(g, &m)
+				}
+			}
+		}
+		w.post()
+		for i := 0; i < len(work); i++ {
+			if !w.apply(work[i].G, &work[i].R) {
+				return false
+			}
+		}
+		for i := 0; i < len(snaps); i++ {
+			w.export(snaps[i].G, mem.Take(&snaps[i].M))
+		}
+	}
+	return true
+}
+
+func (w *Worker) mail(g uint64, m *const raft.Message) {
+	to := string(m.To)
+	if &w.out[to] == nil {
+		w.out[to] = frame(frameRaft)
+	}
+	full := false
+	if f := &w.out[to]; f != nil {
+		codec.PutU(f, g)
+		var raw Vec[byte]
+		raft.EncodeMessage(&raw, m)
+		codec.PutBytes(f, raw[:])
+		full = len(*f) > outFrame
+	}
+	if full {
+		if f := w.out.Take(to); f != nil {
+			_ = w.net.send(to, move f)
+		}
+	}
+}
+
+func (w *Worker) post() {
+	var tos Vec[string]
+	for to, _ := range w.out {
+		tos = append(tos, to)
+	}
+	for _, to := range tos {
+		if f := w.out.Take(to); f != nil {
+			_ = w.net.send(to, move f)
+		}
+	}
+}
+
+func (w *Worker) apply(g uint64, rd *const raft.Ready) bool {
+	var answers Vec[struct{ To Reply; R Resp }]
+	if gr := &w.groups[g]; gr != nil {
+		if rd.SoftChanged {
+			gr.lead = rd.Lead
+			if w.debug {
+				fmt.Println(nowMs()%1000000, w.opt.ID, "group", g, rd.State.String(), "term", gr.core.Term(), "lead", string(rd.Lead))
+			}
+			leads := rd.State == raft.Leader
+			if gr.leader && !leads {
+				lost(&w.sh, gr, &answers)
+			}
+			if leads && !gr.leader {
+				gr.leader = true
+				gr.since = nowMs()
+			}
+		}
+		for i := 0; i < len(rd.Committed); i++ {
+			e := &rd.Committed[i]
+			if e.Type == raft.LogNoop && gr.leader && e.Term == gr.core.Term() {
+				gr.ready = true
+				if gr.part != nil {
+					gr.part.lead(e.Term)
+				}
+				continue
+			}
+			if e.Type != raft.LogCommand {
+				continue
+			}
+			var results Vec[shard.Result]
+			msg := ""
+			version := uint64(0)
+			if gr.part != nil {
+				p := &gr.part
+				results = p.st.Apply(e.Data[:])
+				if p.st.Err != nil {
+					fmt.Println("shard", g, ":", p.st.Err.Error())
+					return false
+				}
+				if p.leader {
+					p.react()
+				}
+			} else {
+				w.sh.Meta.With(func(m *meta.State) {
+					if err := m.Apply(e.Data[:]); err != nil {
+						msg = err.Error()
+					}
+					version = m.Cfg.Version
+				})
+				w.sh.learn()
+			}
+			if b := gr.inflight.Take(e.Index); b != nil {
+				var bt batch = move b
+				if bt.term != e.Term {
+					for j := 0; j < len(bt.waiters); j++ {
+						answers = append(answers, struct{ To Reply; R Resp }{To: bt.waiters[j].reply, R: failed(CodeLost)})
+					}
+					continue
+				}
+				at := 0
+				for j := 0; j < len(bt.waiters); j++ {
+					x := &bt.waiters[j]
+					r := Resp{Err: msg}
+					if version != 0 {
+						r.Data = strconv.FormatUint(version, 10)
+					}
+					if msg != "" {
+						r.Code = CodeRefused
+					}
+					if len(x.pre) > 0 {
+						r.Results = mem.Take(&x.pre)
+						k := at
+						for z := 0; z < len(r.Results); z++ {
+							if r.Results[z].Code == resPending {
+								r.Results[z] = results[k]
+								k++
+							}
+						}
+						count(&w.sh.Count, x, &r)
+					} else {
+						for z := at; z < at+x.ops && z < len(results); z++ {
+							r.Results = append(r.Results, results[z])
+						}
+					}
+					at += x.ops
+					answers = append(answers, struct{ To Reply; R Resp }{To: x.reply, R: move r})
+				}
+			}
+		}
+	}
+	slices.Reverse(answers[:])
+	for len(answers) > 0 {
+		w.late = append(w.late, answers.Pop() ?? panic("answers"))
+	}
+	return true
+}
+
+func count(c *const Counters, x *const waiter, r *const Resp) {
+	if x.sub != 0 {
+		_ = c.Acked.Get().Add(uint64(len(x.settled)))
+		return
+	}
+	ok := 0
+	for _, y := range r.Results {
+		if y.Code == shard.OK {
+			ok++
+		}
+	}
+	_ = c.Published.Get().Add(uint64(ok))
+	_ = c.Refused.Get().Add(uint64(len(r.Results) - ok))
+}
+
+// lost ends this node's leadership of a group.
+func lost(sh *const Shared, gr *Group, answers *Vec[struct{ To Reply; R Resp }]) {
+	gr.leader, gr.ready = false, false
+	var idx Vec[uint64]
+	for i, _ := range gr.inflight {
+		idx = append(idx, i)
+	}
+	for _, i := range idx {
+		if b := gr.inflight.Take(i); b != nil {
+			for j := 0; j < len(b.waiters); j++ {
+				*answers = append(*answers, struct{ To Reply; R Resp }{To: b.waiters[j].reply, R: failed(CodeLost)})
+			}
+		}
+	}
+	if gr.part != nil {
+		ws := mem.Take(&gr.part.waiters)
+		for j := 0; j < len(ws); j++ {
+			*answers = append(*answers, struct{ To Reply; R Resp }{To: ws[j].reply, R: failed(CodeNotLeader)})
+		}
+		gone := gr.part.withdraw()
+		sh.Hub.Update(gone[:])
+		gr.part.follow()
+	}
+	sh.dropLeader(gr.id, sh.Self)
+}
+
+// ---- snapshots ----
+
+func (gr *const Group) snapshotMeta() raft.SnapshotMeta {
+	at := gr.core.Applied()
+	term, _ := gr.core.TermAt(at)
+	conf, ci := gr.core.ConfigurationAt(at)
+	return raft.SnapshotMeta{Index: at, Term: term, Configuration: move conf, ConfigurationIndex: ci}
+}
+
+// save writes a snapshot of the group's state, on a thread: the state is
+// encoded here, the fsyncs happen there.
+func (w *Worker) save(g uint64) {
+	gr := &w.groups[g]
+	if gr == nil {
+		return
+	}
+	if gr.snapBusy || gr.core.Applied() <= gr.snapIndex {
+		return
+	}
+	m := gr.snapshotMeta()
+	var blob Vec[byte]
+	var mark store.Mark
+	if gr.part != nil {
+		k, err := gr.part.st.Store.Mark()
+		if err != nil {
+			gr.part.st.Err = err
+			return
+		}
+		mark = move k
+		blob = gr.part.st.Encode(&mark)
+	} else {
+		w.sh.Meta.With(func(x *meta.State) { blob = x.Snapshot() })
+	}
+	gr.snapBusy = true
+	gr.savedAt = nowMs()
+	gr.logBytes = 0
+	gr.entries = 0
+	index, size := m.Index, len(blob)
+	data := encodeSnap(&m, gr.dataN, blob[:])
+	path := filepath.Join(gr.dir, "snap")
+	inbox := w.inbox
+	type job struct {
+		data Vec[byte]
+		mark store.Mark
+	}
+	th := thread.SpawnWith(job{data: move data, mark: move mark}, move func(move j job) {
+		ok := true
+		for _, f := range j.mark.Dirty {
+			fh, err := os.OpenFile(f, os.O_RDWR, 0)
+			if err != nil || fh.Sync() != nil {
+				ok = false
+			}
+		}
+		if len(j.mark.Dirty) > 0 {
+			wal.SyncDir(filepath.Dir(j.mark.Dirty[0]))
+		}
+		if ok {
+			ok = wal.WriteFileAtomic(path, j.data[:]) == nil
+		}
+		inbox.Send(Event.SnapSaved{Group: g, Index: index, Size: size, Retired: move j.mark.Retired, OK: ok})
+	})
+	th.Detach()
+	_ = w.sh.Count.Snapshots.Get().Add(1)
+}
+
+func (w *Worker) saved(g, index uint64, size int, retired []const uint32, ok bool) {
+	if gr := &w.groups[g]; gr != nil {
+		gr.snapBusy = false
+		if !ok {
+			fmt.Println("group", g, ": writing the snapshot failed")
+			if gr.part != nil {
+				gr.part.st.Store.Remark(retired)
+			}
+			return
+		}
+		if index < gr.snapIndex {
+			return // a newer one was installed meanwhile
+		}
+		gr.snapIndex = index
+		gr.snapSize = size
+		if gr.part != nil {
+			gr.part.st.Store.Delete(retired)
+		}
+		// Keep the last few megabytes of entries for followers that are a
+		// little behind.
+		upTo := index
+		conf, _ := gr.core.Configuration()
+		if len(conf.Servers) > 1 {
+			kept := 0
+			k := len(gr.sizes)
+			for k > 0 && (gr.sizes[k-1].index > index || kept+gr.sizes[k-1].bytes <= trailingBytes) {
+				k--
+				kept += gr.sizes[k].bytes
+			}
+			if k < len(gr.sizes) && gr.sizes[k].index <= upTo {
+				upTo = gr.sizes[k].index - 1
+			}
+		}
+		term, known := gr.core.TermAt(index)
+		if known {
+			cf, ci := gr.core.ConfigurationAt(index)
+			m := raft.SnapshotMeta{Index: index, Term: term, Configuration: move cf, ConfigurationIndex: ci}
+			gr.core.Compact(upTo, &m)
+		}
+		var rest Vec[entrySize]
+		for _, s := range gr.sizes {
+			if s.index > upTo {
+				rest = append(rest, s)
+			}
+		}
+		gr.sizes = move rest
+	}
+	w.release()
+}
+
+func (w *Worker) release() {
+	snap := w.covered()
+	w.log.Release(&snap)
+}
+
+func (w *const Worker) covered() map[uint64]uint64 {
+	snap := map[uint64]uint64{}
+	for g, gr := range w.groups {
+		snap[g] = gr.snapIndex
+	}
+	return move snap
+}
+
+// export streams the group's current state to a replica that is too far
+// behind for the log.
+func (w *Worker) export(g uint64, move m raft.Message) {
+	to := string(m.To)
+	var x ?Export
+	if gr := &w.groups[g]; gr != nil {
+		if gr.exports[to] {
+			return
+		}
+		m.Snapshot = gr.snapshotMeta()
+		var head Vec[byte]
+		raft.EncodeMessage(&head, &m)
+		e := Export{Group: g, To: to, Head: move head}
+		if gr.part != nil {
+			p := &gr.part
+			mark, err := p.st.Store.Mark()
+			if err != nil {
+				p.st.Err = err
+				return
+			}
+			e.Blob = p.st.Encode(&mark)
+			e.Dir = filepath.Join(w.net.tmp, fmt.Sprintf("out-%d-%d", g, w.net.next.Get().Add(1)))
+			_ = os.MkdirAll(e.Dir, 0o755)
+			ok := true
+			for _, n := range mark.Live {
+				from := store.Path(p.st.Store.Dir(), n)
+				if os.Link(from, store.Path(e.Dir, n)) != nil {
+					ok = false
+				}
+				size := mark.Off
+				if n != mark.Cur {
+					size = 0
+					if st, serr := os.Stat(from); serr == nil {
+						size = st.Size()
+					}
+				}
+				e.Files.push(n)
+				e.Sizes.push(size)
+			}
+			// This was not a snapshot on disk: what Mark handed over still
+			// has to be synced and deleted by the next one.
+			p.st.Store.Unmark(&mark)
+			if !ok {
+				_ = os.RemoveAll(e.Dir)
+				gr.core.ReportSnapshot(raft.ServerID(to), false)
+				return
+			}
+		} else {
+			w.sh.Meta.With(func(s *meta.State) { e.Blob = s.Snapshot() })
+		}
+		gr.exports[to] = true
+		x = move e
+	}
+	if e := move x; e != nil {
+		w.net.sendSnapshot(move e)
+	}
+}
+
+// snapIn feeds a received snapshot to raft, naming the directory its files
+// are in; raft hands it back in Ready if it wants it.
+func (w *Worker) snapIn(g uint64, move m raft.Message, dir string) {
+	if &w.groups[g] == nil {
+		if err := w.open(g, nil); err != nil {
+			fmt.Println("group", g, ":", err.Error())
+			return
+		}
+	}
+	m.SnapshotData = Vec[byte](dir)
+	w.step(g, move m)
+	// Do it at once, so the directory is either used or removed here.
+	if !w.advance() {
+		w.fail = true
+	}
+	_ = os.RemoveAll(dir)
+}
+
+// install replaces a group's state with a received snapshot.
+func (w *Worker) install(g uint64, move s raft.ReceivedSnapshot) bool {
+	dir := string(s.Data[:])
+	blob, err := os.ReadFile(filepath.Join(dir, "index"))
+	if err != nil {
+		fmt.Println("snapshot:", err.Error())
+		return false
+	}
+	gr := &w.groups[g] ?? panic("install")
+	gr.leader, gr.ready = false, false
+	old := gr.dataN
+	next := old + 1
+	if g == metaGroup {
+		m, merr := meta.Restore(blob[:])
+		if merr != nil {
+			fmt.Println("snapshot:", merr.Error())
+			return false
+		}
+		var slot ?meta.State = move m
+		w.sh.Meta.With(func(x *meta.State) {
+			if y := mem.Take(&slot); y != nil {
+				*x = move y
+			}
+		})
+		w.sh.learn()
+	} else {
+		_ = os.Remove(filepath.Join(dir, "index"))
+		if rerr := os.Rename(dir, dataDir(gr.dir, next)); rerr != nil {
+			fmt.Println("snapshot:", rerr.Error())
+			return false
+		}
+		wal.SyncDir(gr.dir)
+		st, serr := shard.Restore(blob[:], dataDir(gr.dir, next), w.opt.SegmentBytes)
+		if serr != nil {
+			fmt.Println("snapshot of group", g, ":", serr.Error())
+			return false
+		}
+		gr.part = newPart(g, move st)
+	}
+	data := encodeSnap(&s.Meta, next, blob[:])
+	if werr := wal.WriteFileAtomic(filepath.Join(gr.dir, "snap"), data[:]); werr != nil {
+		fmt.Println("snapshot:", werr.Error())
+		return false
+	}
+	gr.dataN = next
+	gr.snapIndex = s.Meta.Index
+	gr.snapSize = len(blob)
+	gr.sizes.Clear()
+	_ = os.RemoveAll(dataDir(gr.dir, old))
+	return true
+}
+
+// leaveGroup removes a replica that is no longer a member, if the
+// placement agrees that it does not belong here.
+func (w *Worker) leaveGroup(g uint64) {
+	if g == metaGroup || &w.groups[g] == nil {
+		return
+	}
+	mine := true
+	self := w.opt.ID
+	w.sh.Meta.With(func(m *meta.State) {
+		if g <= uint64(len(m.Place)) {
+			mine = slices.Contains(m.Place[int(g)-1][:], self)
+		}
+	})
+	if mine {
+		return
+	}
+	if gr := w.groups.Take(g); gr != nil {
+		if gr.leader {
+			w.groups[g] = move gr
+			return
+		}
+		w.log.Drop(g)
+		dir := gr.dir
+		gr.part = nil
+		_ = os.RemoveAll(dir)
+		w.sh.stats.With(func(m *map[uint64]GroupStat) { delete(*m, g) })
+	}
+}
+
+// ---- time ----
+
+func (w *Worker) tick(now int64) {
+	steps := (now - w.ticked) / tickMs
+	if steps > 3 {
+		steps = 3 // the machine slept or the disk stalled: do not elect in a burst
+		w.ticked = now
+	} else {
+		w.ticked += steps * tickMs
+	}
+	house := now-w.housed >= 500
+	if house {
+		w.housed = now
+	}
+	cfg := w.sh.CfgVersion()
+	ids := w.ids()
+	for _, g := range ids {
+		if gr := &w.groups[g]; gr != nil {
+			for k := int64(0); k < steps; k++ {
+				gr.core.Tick()
+			}
+			if gr.ready && gr.part != nil {
+				p := &gr.part
+				p.tick()
+				if p.st.Cfg.Version < cfg && (p.asked < cfg || now-p.askedAt > 2000) {
+					p.asked, p.askedAt = cfg, now
+					c := w.sh.Config()
+					op := cfgOp(&c)
+					p.ops = append(p.ops, op[:]...)
+					p.nops++
+					p.waiters = append(p.waiters, waiter{ops: 1})
+				}
+			}
+		}
+		if house {
+			w.keep(g, now)
+		}
+	}
+	if house && w.log.Segments() > maxSegments {
+		snap := w.covered()
+		for _, g := range w.log.Laggards(&snap) {
+			w.save(g)
+		}
+	}
+}
+
+// keep is a group's periodic housekeeping.
+func (w *Worker) keep(g uint64, now int64) {
+	due := false
+	if gr := &w.groups[g]; gr != nil {
+		limit := snapLogBytes
+		if 2*gr.snapSize > limit {
+			limit = 2 * gr.snapSize
+		}
+		due = gr.logBytes >= limit || gr.entries >= snapEntries || (gr.part == nil && gr.entries >= 64) ||
+			(gr.logBytes >= idleLogBytes && now-gr.savedAt > idleSaveMs)
+		if gr.part != nil {
+			gr.part.st.Shrink()
+			if gr.part.st.Compact() {
+				due = due || gr.part.st.Store.Segments() > 4
+			}
+		}
+	}
+	if due {
+		w.save(g)
+	}
+	w.reconcile(g, now)
+}
+
+// ---- membership and leadership ----
+
+// reconcile, on a group's leader, moves its membership one step towards
+// the placement the meta group decided, and its leadership towards the
+// preferred replica.
+func (w *Worker) reconcile(g uint64, now int64) {
+	gr := &w.groups[g]
+	if gr == nil {
+		return
+	}
+	if !gr.ready || gr.core.LeadTransferee() != "" {
+		return
+	}
+	var want Vec[string]    // voters
+	var learners Vec[string]
+	w.sh.Meta.With(func(m *meta.State) {
+		if g == metaGroup {
+			want = m.Voters()
+			for _, n := range m.Nodes {
+				if !slices.Contains(want[:], n.ID) {
+					learners = append(learners, n.ID)
+				}
+			}
+		} else if g <= uint64(len(m.Place)) {
+			want = append(want, m.Place[int(g)-1][:]...)
+		}
+	})
+	if len(want) == 0 {
+		return
+	}
+	conf, _ := gr.core.Configuration()
+	last := gr.core.LastIndex()
+	self := w.opt.ID
+	near := func(id string) bool {
+		if id == self {
+			return true
+		}
+		k := gr.core.Match(raft.ServerID(id))
+		return k > 0 && k+200 >= last
+	}
+	var all Vec[string]
+	all = append(all, want[:]...)
+	all = append(all, learners[:]...)
+	// Members to add, one at a time, as learners first.
+	for _, id := range all {
+		if !member(&conf, id) {
+			if !w.sh.Alive(id) {
+				continue
+			}
+			var c raft.Configuration = conf.Clone()
+			c.Servers = append(c.Servers, raft.Server{Suffrage: raft.Nonvoter, ID: raft.ServerID(id), Address: raft.ServerAddress(w.sh.addr(id))})
+			_, _, _ = gr.core.ProposeConfiguration(&c)
+			return
+		}
+	}
+	settled := true
+	for _, id := range want {
+		if conf.IsVoter(raft.ServerID(id)) {
+			settled = settled && near(id)
+			continue
+		}
+		settled = false
+		if near(id) {
+			c := conf.Clone()
+			for i := 0; i < len(c.Servers); i++ {
+				if string(c.Servers[i].ID) == id {
+					c.Servers[i].Suffrage = raft.Voter
+				}
+			}
+			_, _, _ = gr.core.ProposeConfiguration(&c)
+			return
+		}
+	}
+	if settled {
+		for i := 0; i < len(conf.Servers); i++ {
+			id := string(conf.Servers[i].ID)
+			demote := slices.Contains(learners[:], id) && conf.Servers[i].Suffrage == raft.Voter
+			if slices.Contains(all[:], id) && !demote {
+				continue
+			}
+			if id == self {
+				w.handOver(g, "")
+				return
+			}
+			c := conf.Clone()
+			if demote {
+				c.Servers[i].Suffrage = raft.Nonvoter
+			} else {
+				_ = c.Servers.Remove(i)
+			}
+			_, _, _ = gr.core.ProposeConfiguration(&c)
+			return
+		}
+	}
+	if g != metaGroup && want[0] != self && !w.sh.Stopping() && now-gr.since > 3000 && w.sh.aliveFor(want[0]) > 3000 &&
+		conf.IsVoter(raft.ServerID(want[0])) && near(want[0]) {
+		_ = gr.core.TransferLeadership(raft.ServerID(want[0]))
+	}
+}
+
+func member(c *const raft.Configuration, id string) bool {
+	for _, s := range c.Servers {
+		if string(s.ID) == id {
+			return true
+		}
+	}
+	return false
+}
+
+// handOver gives a group's leadership to the voter that is furthest along.
+func (w *Worker) handOver(g uint64, to string) {
+	if gr := &w.groups[g]; gr != nil {
+		if !gr.leader {
+			return
+		}
+		best, at := to, uint64(0)
+		conf, _ := gr.core.Configuration()
+		for _, s := range conf.Servers {
+			id := string(s.ID)
+			if to != "" || id == w.opt.ID || s.Suffrage != raft.Voter || !w.sh.Alive(id) {
+				continue
+			}
+			if k := gr.core.Match(s.ID); best == "" || k > at {
+				best, at = id, k
+			}
+		}
+		if best != "" {
+			_ = gr.core.TransferLeadership(raft.ServerID(best))
+		}
+	}
+}
+
+// ---- telling others ----
+
+// publishNews updates the hubs of every node with what changed: which
+// shards this worker leads, what they have to deliver, whose deliveries
+// ended.
+func (w *Worker) publishNews(now int64) {
+	all := now-w.shown >= 500
+	if all {
+		w.shown = now
+	}
+	var us Vec[Avail]
+	var credits Vec[uint64]
+	var leads Vec[struct{ G uint64; L LeaderInfo }]
+	ids := w.ids()
+	for _, g := range ids {
+		if gr := &w.groups[g]; gr != nil {
+			if gr.ready {
+				l := LeaderInfo{Node: w.opt.ID, Term: gr.core.Term()}
+				if gr.part != nil {
+					l.Cfg = gr.part.st.Cfg.Version
+					for _, a := range gr.part.news(all, &w.sh.Count, &credits) {
+						us = append(us, a)
+					}
+				}
+				if all || w.told[g] != l {
+					w.told[g] = l
+					w.sh.setLeader(g, l)
+					leads = append(leads, struct{ G uint64; L LeaderInfo }{G: g, L: l})
+				}
+			} else {
+				delete(w.told, g)
+			}
+		}
+	}
+	if all {
+		w.report()
+	}
+	if len(us) > 0 {
+		w.sh.Hub.Update(us[:])
+	}
+	if len(credits) > 0 {
+		w.sh.Hub.Credit(credits[:])
+	}
+	if len(us) == 0 && len(credits) == 0 && len(leads) == 0 && !all {
+		return
+	}
+	var nodes Vec[string]
+	self := w.opt.ID
+	w.sh.Meta.With(func(m *meta.State) {
+		for _, n := range m.Nodes {
+			if n.ID != self {
+				nodes = append(nodes, n.ID)
+			}
+		}
+	})
+	for _, n := range nodes {
+		f := frame(frameGossip)
+		codec.PutU(&f, uint64(len(leads)))
+		for _, l := range leads {
+			codec.PutU(&f, l.G)
+			codec.PutU(&f, l.L.Term)
+			codec.PutU(&f, l.L.Cfg)
+		}
+		codec.PutU(&f, uint64(len(us)))
+		for _, a := range us {
+			codec.PutU(&f, uint64(a.Sub))
+			codec.PutU(&f, a.Shard)
+			codec.PutI(&f, a.Weight)
+			codec.PutU(&f, uint64(a.N))
+		}
+		codec.PutU(&f, uint64(len(credits)))
+		for _, c := range credits {
+			codec.PutU(&f, c)
+		}
+		_ = w.net.send(n, move f)
+	}
+}
+
+func (w *Worker) report() {
+	w.stored = 0
+	for _, gr := range w.groups {
+		if gr.part != nil {
+			w.stored += len(gr.part.st.Msgs)
+		}
+	}
+	var out Vec[GroupStat]
+	for g, gr := range w.groups {
+		var ts Vec[SubTotals]
+		if gr.ready && gr.part != nil {
+			ts = gr.part.totals()
+		}
+		w.sh.subs.With(func(m *map[uint64]Vec[SubTotals]) { (*m)[g] = mem.Take(&ts) })
+		conf, _ := gr.core.Configuration()
+		s := GroupStat{Shard: g, Leader: string(gr.core.Lead()), Term: gr.core.Term(), Applied: gr.core.Applied(), Voters: conf.Voters()}
+		if gr.part != nil {
+			gr.part.fill(&s)
+		}
+		out = append(out, s)
+	}
+	w.sh.stats.With(func(m *map[uint64]GroupStat) {
+		for _, s := range out {
+			(*m)[s.Shard] = s
+		}
+	})
+}

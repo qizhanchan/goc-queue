@@ -1,0 +1,793 @@
+// Package shard is the replicated state machine of one shard: the messages
+// of every tenant placed on it and what each subscription still has to ack.
+// It is deterministic -- the same entries give the same state on every
+// replica. What only the leader needs (who is served next, what is in
+// flight) lives in package sched and is rebuilt from here.
+package shard
+
+import (
+	"mem"
+	"slices"
+	"sync"
+
+	"github.com/qizhanchan/goc-queue/internal/codec"
+	"github.com/qizhanchan/goc-queue/internal/model"
+	"github.com/qizhanchan/goc-queue/internal/store"
+)
+
+const (
+	// DedupWindowMs is how long a dedup id is remembered.
+	DedupWindowMs = int64(10 * 60 * 1000)
+	sweepBudget   = 50_000
+)
+
+// Msg is a stored message's index entry; its body is in the store.
+type Msg struct {
+	Loc    store.Loc
+	Topic  uint32
+	Prio   uint8
+	Pend   uint64 // a bit per slot (subscription or snapshot) that needs it
+	Pub    int64
+	Due    int64
+	Tenant string
+	Key    string
+}
+
+type DeadInfo struct {
+	Attempts uint32
+	At       int64
+}
+
+type SubState struct {
+	Cfg    model.Sub
+	Filter model.Filter
+	// Fails holds failed-delivery counts, only of messages that have any.
+	Fails map[uint64]uint32
+	Dead  map[uint64]DeadInfo
+}
+
+type holder struct {
+	slot   int
+	filter model.Filter
+}
+
+type topicState struct {
+	cfg     model.Topic
+	holders Vec[holder]
+}
+
+type Tenant struct {
+	Name   string
+	Msgs   int64
+	// Policy is boxed: few of a million tenants have one.
+	Policy ?sync.Ref[model.Policy]
+}
+
+type dedupItem struct {
+	key string
+	at  int64
+}
+
+// Ev tells the leader's dispatcher what an entry changed.
+type Ev enum {
+	Added  uint64
+	Acked  struct{ Sub uint32; Seq uint64 }
+	Died   struct{ Sub uint32; Seq uint64 }
+	Reload uint32 // the subscription's queue changed as a whole
+	Config
+	Policy string
+}
+
+type State struct {
+	Store     store.Store
+	Msgs      map[uint64]Msg
+	Next      uint64 // the next sequence number
+	low       uint64
+	cursor    uint64
+	Cfg       model.Config
+	topics    map[uint32]topicState
+	Subs      map[uint32]SubState
+	Tenants   map[string]Tenant
+	dedup     map[string]uint64
+	dedupQ    Vec[dedupItem]
+	dedupHead int
+	peak      int // most messages held since the tables were last rebuilt
+
+	// Events collects changes when Watch is set (on the leader).
+	Watch  bool
+	Events Vec[Ev]
+	// Err is a store failure: the replica cannot go on.
+	Err error
+}
+
+func New(dir string, segBytes int64) (State, error) {
+	st, err := store.Open(dir, segBytes, 0, 0)
+	if err != nil {
+		return _, err
+	}
+	return State{Store: move st, Next: 1, low: 1, cursor: 1}, nil
+}
+
+func (s *State) emit(e Ev) {
+	if s.Watch {
+		s.Events = append(s.Events, e)
+	}
+}
+
+// Apply applies an entry and returns a result per operation.
+func (s *State) Apply(data []const byte) Vec[Result] {
+	var out Vec[Result]
+	d := codec.NewDec(data)
+	now := d.I()
+	for d.More() {
+		op := d.B()
+		switch op {
+		case opPublish:
+			p := GetPub(&d)
+			if !d.Bad() {
+				out = append(out, s.publish(now, &p))
+			}
+		case opAck:
+			sub := uint32(d.U())
+			n := d.Count()
+			hit := 0
+			for i := 0; i < n && !d.Bad(); i++ {
+				if s.ack(sub, d.U(), now) {
+					hit++
+				}
+			}
+			out = append(out, Result{N: hit})
+		case opFail, opDead:
+			sub := uint32(d.U())
+			seq := d.U()
+			att := uint32(d.U())
+			out = append(out, s.fail(sub, seq, att, op == opDead, now))
+		case opConfig:
+			c := model.GetConfig(&d)
+			if !d.Bad() {
+				s.setConfig(move c, now)
+			}
+			out = append(out, Result{})
+		case opPolicy:
+			t := d.Str()
+			p := model.GetPolicy(&d)
+			s.setPolicy(t, p)
+			out = append(out, Result{})
+		case opRedrive:
+			sub := uint32(d.U())
+			tenant := d.Str()
+			out = append(out, s.redrive(sub, tenant, d.Int()))
+		case opPurge:
+			sub := uint32(d.U())
+			tenant := d.Str()
+			out = append(out, s.purge(sub, tenant, d.Bool(), now))
+		case opSeek:
+			sub := uint32(d.U())
+			at := d.I()
+			out = append(out, s.seek(sub, at, uint32(d.U()), now))
+		case opSweep:
+			out = append(out, s.sweep(now))
+		default:
+			out = append(out, Result{Code: Broken})
+			return move out
+		}
+	}
+	if err := s.Store.Flush(); err != nil {
+		s.Err = err
+	}
+	return move out
+}
+
+// ---- publishing ----
+
+func (s *State) publish(now int64, p *const Pub) Result {
+	if &s.topics[p.Topic] == nil {
+		return Result{Code: NoTopic}
+	}
+	dk := ""
+	if p.Dedup != "" {
+		s.expireDedup(now)
+		var kb Vec[byte]
+		codec.PutU(&kb, uint64(p.Topic))
+		codec.PutStr(&kb, p.Tenant)
+		codec.PutStr(&kb, p.Dedup)
+		dk = string(move kb)
+		if first := &s.dedup[dk]; first != nil {
+			return Result{Code: Duplicate, Seq: *first}
+		}
+	}
+	tenant := p.Tenant
+	if t := &s.Tenants[tenant]; t != nil {
+		tenant = t.Name // share the string
+		if ref := t.Policy; ref != nil {
+			pol := ref.Get()
+			if pol.MaxBacklog > 0 && t.Msgs >= pol.MaxBacklog {
+				return Result{Code: Backlog}
+			}
+		}
+	}
+	pend := uint64(0)
+	var attrs Vec[model.Attr]
+	parsed := false
+	tp := &s.topics[p.Topic] ?? panic("shard: topic")
+	for i := 0; i < len(tp.holders); i++ {
+		h := &tp.holders[i]
+		if !h.filter.Empty() && !parsed {
+			bd := codec.NewDec(p.Body[:])
+			attrs = bodyAttrs(&bd)
+			parsed = true
+		}
+		if h.filter.Match(attrs[:]) {
+			pend |= uint64(1) << uint(h.slot)
+		}
+	}
+	keep := pend != 0 || tp.cfg.RetainAckedMs > 0
+	seq := s.Next
+	s.Next++
+	if dk != "" {
+		s.dedup[dk] = seq
+		s.dedupQ = append(s.dedupQ, dedupItem{key: dk, at: now})
+	}
+	if !keep {
+		return Result{Seq: seq}
+	}
+	loc, err := s.Store.Append(seq, p.Body[:])
+	if err != nil {
+		s.Err = err
+		return Result{Code: Broken}
+	}
+	due := p.Due
+	if due <= now {
+		due = 0
+	}
+	if len(s.Msgs) >= s.peak {
+		s.peak = len(s.Msgs) + 1
+	}
+	s.Msgs[seq] = Msg{Loc: loc, Topic: p.Topic, Prio: p.Prio, Pend: pend, Pub: now, Due: due, Tenant: tenant, Key: p.Key}
+	if t := &s.Tenants[tenant]; t != nil {
+		t.Msgs++
+	} else {
+		s.Tenants[tenant] = Tenant{Name: tenant, Msgs: 1}
+	}
+	if pend != 0 {
+		s.emit(Ev.Added(seq))
+	}
+	return Result{Seq: seq}
+}
+
+func (s *State) expireDedup(now int64) {
+	for s.dedupHead < len(s.dedupQ) && s.dedupQ[s.dedupHead].at+DedupWindowMs <= now {
+		delete(s.dedup, s.dedupQ[s.dedupHead].key)
+		s.dedupHead++
+	}
+	if s.dedupHead > 1024 && s.dedupHead*2 > len(s.dedupQ) {
+		var rest Vec[dedupItem]
+		rest = append(rest, s.dedupQ[s.dedupHead:]...)
+		s.dedupQ = move rest
+		s.dedupHead = 0
+	}
+}
+
+// ---- acknowledging ----
+
+func (s *State) slotOf(sub uint32) int {
+	if ss := &s.Subs[sub]; ss != nil {
+		return ss.Cfg.Slot
+	}
+	return -1
+}
+
+// clear drops slot's claim on seq and removes the message when nothing
+// needs it any more.
+func (s *State) clear(seq uint64, slot int, now int64) bool {
+	m := &s.Msgs[seq]
+	if m == nil {
+		return false
+	}
+	bit := uint64(1) << uint(slot)
+	if m.Pend&bit == 0 {
+		return false
+	}
+	m.Pend &^= bit
+	free, topic, pub := m.Pend == 0, m.Topic, m.Pub
+	if free && !s.retained(topic, pub, now) {
+		s.remove(seq)
+	}
+	return true
+}
+
+func (s *const State) retained(topic uint32, pub, now int64) bool {
+	if t := &s.topics[topic]; t != nil {
+		return t.cfg.RetainAckedMs > 0 && pub+t.cfg.RetainAckedMs > now
+	}
+	return false
+}
+
+func (s *State) remove(seq uint64) {
+	taken := s.Msgs.Take(seq)
+	if taken == nil {
+		return
+	}
+	m := taken
+	s.Store.Free(m.Loc)
+	empty := false
+	if t := &s.Tenants[m.Tenant]; t != nil {
+		t.Msgs--
+		empty = t.Msgs <= 0 && t.Policy == nil
+	}
+	if empty {
+		// A micro queue with nothing in it leaves nothing behind.
+		delete(s.Tenants, m.Tenant)
+	}
+}
+
+func (s *State) ack(sub uint32, seq uint64, now int64) bool {
+	slot := -1
+	if ss := &s.Subs[sub]; ss != nil {
+		slot = ss.Cfg.Slot
+		if len(ss.Fails) > 0 {
+			delete(ss.Fails, seq)
+		}
+		if len(ss.Dead) > 0 {
+			delete(ss.Dead, seq)
+		}
+	}
+	if slot < 0 || !s.clear(seq, slot, now) {
+		return false
+	}
+	s.emit(Ev.Acked{Sub: sub, Seq: seq})
+	return true
+}
+
+// Pending reports whether sub still needs seq delivered (not acked and not
+// a dead letter).
+func (s *const State) Pending(sub uint32, seq uint64) bool {
+	ss := &s.Subs[sub]
+	m := &s.Msgs[seq]
+	if ss == nil || m == nil {
+		return false
+	}
+	return m.Pend>>uint(ss.Cfg.Slot)&1 == 1 && (len(ss.Dead) == 0 || &ss.Dead[seq] == nil)
+}
+
+func (s *State) fail(sub uint32, seq uint64, attempts uint32, dead bool, now int64) Result {
+	if !s.Pending(sub, seq) {
+		return Result{}
+	}
+	if ss := &s.Subs[sub]; ss != nil {
+		if dead {
+			delete(ss.Fails, seq)
+			ss.Dead[seq] = DeadInfo{Attempts: attempts, At: now}
+		} else {
+			ss.Fails[seq] = attempts
+		}
+	}
+	if dead {
+		s.emit(Ev.Died{Sub: sub, Seq: seq})
+	}
+	return Result{N: 1}
+}
+
+func (s *State) redrive(sub uint32, tenant string, limit int) Result {
+	ss := &s.Subs[sub]
+	if ss == nil {
+		return Result{Code: NoSub}
+	}
+	var pick Vec[uint64]
+	for seq, _ := range ss.Dead {
+		if m := &s.Msgs[seq]; m != nil {
+			if tenant == "" || m.Tenant == tenant {
+				pick = append(pick, seq)
+			}
+		}
+	}
+	slices.Sort(pick[:])
+	if limit > 0 && len(pick) > limit {
+		pick.Truncate(limit)
+	}
+	for _, seq := range pick {
+		delete(ss.Dead, seq)
+	}
+	if len(pick) > 0 {
+		s.emit(Ev.Reload(sub))
+	}
+	return Result{N: len(pick)}
+}
+
+func (s *State) purge(sub uint32, tenant string, deadOnly bool, now int64) Result {
+	slot := s.slotOf(sub)
+	if slot < 0 {
+		return Result{Code: NoSub}
+	}
+	var pick Vec[uint64]
+	if ss := &s.Subs[sub]; ss != nil {
+		if deadOnly {
+			for seq, _ := range ss.Dead {
+				if m := &s.Msgs[seq]; m != nil {
+					if tenant == "" || m.Tenant == tenant {
+						pick = append(pick, seq)
+					}
+				}
+			}
+		} else {
+			for seq, m := range s.Msgs {
+				if m.Topic == ss.Cfg.TopicID && m.Pend>>uint(slot)&1 == 1 && (tenant == "" || m.Tenant == tenant) {
+					pick = append(pick, seq)
+				}
+			}
+		}
+	}
+	for _, seq := range pick {
+		if ss := &s.Subs[sub]; ss != nil {
+			delete(ss.Fails, seq)
+			delete(ss.Dead, seq)
+		}
+		s.clear(seq, slot, now)
+	}
+	if len(pick) > 0 {
+		s.emit(Ev.Reload(sub))
+	}
+	return Result{N: len(pick)}
+}
+
+// topicSeqs lists the stored messages of a topic in order.
+func (s *const State) topicSeqs(topic uint32) Vec[uint64] {
+	var out Vec[uint64]
+	for seq, m := range s.Msgs {
+		if m.Topic == topic {
+			out = append(out, seq)
+		}
+	}
+	slices.Sort(out[:])
+	return move out
+}
+
+func (s *State) seek(sub uint32, at int64, snap uint32, now int64) Result {
+	var topic uint32
+	slot := -1
+	if ss := &s.Subs[sub]; ss != nil {
+		topic, slot = ss.Cfg.TopicID, ss.Cfg.Slot
+	}
+	if slot < 0 {
+		return Result{Code: NoSub}
+	}
+	from := -1
+	if snap != 0 {
+		for i := 0; i < len(s.Cfg.Snapshots); i++ {
+			if s.Cfg.Snapshots[i].ID == snap && s.Cfg.Snapshots[i].TopicID == topic {
+				from = s.Cfg.Snapshots[i].Slot
+			}
+		}
+		if from < 0 {
+			return Result{Code: NoSnap}
+		}
+	}
+	bit := uint64(1) << uint(slot)
+	n := 0
+	for _, seq := range s.topicSeqs(topic) {
+		want, has := false, false
+		var loc store.Loc
+		if m := &s.Msgs[seq]; m != nil {
+			if from >= 0 {
+				want = m.Pend>>uint(from)&1 == 1
+			} else {
+				want = m.Pub >= at
+			}
+			has, loc = m.Pend&bit != 0, m.Loc
+		}
+		if want && !has {
+			want = s.matches(sub, loc)
+		}
+		if want {
+			n++
+			if m := &s.Msgs[seq]; m != nil {
+				m.Pend |= bit
+			}
+		} else {
+			s.clear(seq, slot, now)
+		}
+	}
+	if ss := &s.Subs[sub]; ss != nil {
+		ss.Fails.Clear()
+		ss.Dead.Clear()
+	}
+	s.emit(Ev.Reload(sub))
+	return Result{N: n}
+}
+
+func (s *State) matches(sub uint32, loc store.Loc) bool {
+	if ss := &s.Subs[sub]; ss != nil {
+		if ss.Filter.Empty() {
+			return true
+		}
+	}
+	body, err := s.Store.Read(loc)
+	if err != nil {
+		s.Err = err
+		return false
+	}
+	d := codec.NewDec(body[:])
+	attrs := bodyAttrs(&d)
+	if ss := &s.Subs[sub]; ss != nil {
+		return ss.Filter.Match(attrs[:])
+	}
+	return false
+}
+
+// ---- configuration ----
+
+func (s *State) setPolicy(tenant string, p model.Policy) {
+	if p.IsDefault() {
+		gone := false
+		if t := &s.Tenants[tenant]; t != nil {
+			t.Policy = nil
+			gone = t.Msgs <= 0
+		}
+		if gone {
+			delete(s.Tenants, tenant)
+		}
+	} else if t := &s.Tenants[tenant]; t != nil {
+		t.Policy = sync.NewRef(p)
+	} else {
+		s.Tenants[tenant] = Tenant{Name: tenant, Policy: sync.NewRef(p)}
+	}
+	s.emit(Ev.Policy(tenant))
+}
+
+func compiled(src string) model.Filter {
+	f, err := model.ParseFilter(src)
+	if err != nil {
+		// The meta group checked it; an old filter a newer parser refuses
+		// must not lose messages, so it matches everything.
+		return model.MatchAll()
+	}
+	return move f
+}
+
+func (s *State) setConfig(move c model.Config, now int64) {
+	if c.Version <= s.Cfg.Version {
+		return
+	}
+	// Slots whose owner is gone give up their claims before a new owner of
+	// the same slot takes messages.
+	subs := map[uint32]bool{}
+	for i := 0; i < len(c.Subs); i++ {
+		subs[c.Subs[i].ID] = true
+	}
+	snaps := map[uint32]bool{}
+	for i := 0; i < len(c.Snapshots); i++ {
+		snaps[c.Snapshots[i].ID] = true
+	}
+	topics := map[uint32]bool{}
+	for i := 0; i < len(c.Topics); i++ {
+		topics[c.Topics[i].ID] = true
+	}
+	drop := map[uint32]uint64{} // topic -> slots to clear
+	for i := 0; i < len(s.Cfg.Subs); i++ {
+		o := &s.Cfg.Subs[i]
+		if !subs[o.ID] {
+			drop[o.TopicID] |= uint64(1) << uint(o.Slot)
+			_ = s.Subs.Take(o.ID)
+		}
+	}
+	known := map[uint32]bool{}
+	for i := 0; i < len(s.Cfg.Snapshots); i++ {
+		o := &s.Cfg.Snapshots[i]
+		known[o.ID] = true
+		if !snaps[o.ID] {
+			drop[o.TopicID] |= uint64(1) << uint(o.Slot)
+		}
+	}
+	goneTopic := false
+	for i := 0; i < len(s.Cfg.Topics); i++ {
+		if !topics[s.Cfg.Topics[i].ID] {
+			goneTopic = true
+		}
+	}
+	if len(drop) > 0 || goneTopic {
+		var gone Vec[uint64]
+		var seqs Vec[uint64]
+		for seq, _ := range s.Msgs {
+			seqs = append(seqs, seq)
+		}
+		for _, seq := range seqs {
+			free, topic, pub := false, uint32(0), int64(0)
+			if m := &s.Msgs[seq]; m != nil {
+				m.Pend &^= drop[m.Topic]
+				free, topic, pub = m.Pend == 0, m.Topic, m.Pub
+			}
+			if !topics[topic] || (free && !s.retained(topic, pub, now)) {
+				gone = append(gone, seq)
+			}
+		}
+		for _, seq := range gone {
+			s.remove(seq)
+		}
+	}
+	// A new snapshot copies its subscription's claims.
+	for i := 0; i < len(c.Snapshots); i++ {
+		n := &c.Snapshots[i]
+		if known[n.ID] {
+			continue
+		}
+		from := s.slotOf(n.SourceSub)
+		if from < 0 {
+			continue
+		}
+		for _, seq := range s.topicSeqs(n.TopicID) {
+			if m := &s.Msgs[seq]; m != nil {
+				if m.Pend>>uint(from)&1 == 1 {
+					m.Pend |= uint64(1) << uint(n.Slot)
+				}
+			}
+		}
+	}
+	s.Cfg = move c
+	s.index()
+	s.emit(Ev.Config)
+}
+
+// index rebuilds the lookup tables from Cfg.
+func (s *State) index() {
+	s.topics.Clear()
+	for i := 0; i < len(s.Cfg.Topics); i++ {
+		t := s.Cfg.Topics[i]
+		var hs Vec[holder]
+		for j := 0; j < len(s.Cfg.Subs); j++ {
+			if s.Cfg.Subs[j].TopicID == t.ID {
+				hs = append(hs, holder{slot: s.Cfg.Subs[j].Slot, filter: compiled(s.Cfg.Subs[j].Filter)})
+			}
+		}
+		for j := 0; j < len(s.Cfg.Snapshots); j++ {
+			if s.Cfg.Snapshots[j].TopicID == t.ID {
+				hs = append(hs, holder{slot: s.Cfg.Snapshots[j].Slot, filter: compiled(s.Cfg.Snapshots[j].Filter)})
+			}
+		}
+		s.topics[t.ID] = topicState{cfg: t, holders: move hs}
+	}
+	for j := 0; j < len(s.Cfg.Subs); j++ {
+		c := s.Cfg.Subs[j]
+		if ss := &s.Subs[c.ID]; ss != nil {
+			ss.Cfg = c
+			ss.Filter = compiled(c.Filter)
+		} else {
+			s.Subs[c.ID] = SubState{Cfg: c, Filter: compiled(c.Filter)}
+		}
+	}
+}
+
+// sweep looks at a stretch of messages and drops what is past retention.
+func (s *State) sweep(now int64) Result {
+	s.expireDedup(now)
+	for s.low < s.Next && &s.Msgs[s.low] == nil {
+		s.low++
+	}
+	if s.cursor < s.low || s.cursor >= s.Next {
+		s.cursor = s.low
+	}
+	n := 0
+	for left := sweepBudget; left > 0 && s.cursor < s.Next; left-- {
+		seq := s.cursor
+		s.cursor++
+		mask := uint64(0)
+		free, topic, pub := false, uint32(0), int64(0)
+		if m := &s.Msgs[seq]; m != nil {
+			from := m.Pub
+			if m.Due > from {
+				from = m.Due
+			}
+			for i := 0; i < len(s.Cfg.Subs); i++ {
+				c := &s.Cfg.Subs[i]
+				if c.TopicID == m.Topic && m.Pend>>uint(c.Slot)&1 == 1 && from+c.RetentionMs <= now {
+					mask |= uint64(1) << uint(c.Slot)
+				}
+			}
+			free, topic, pub = m.Pend&^mask == 0, m.Topic, m.Pub
+		}
+		done := free && !s.retained(topic, pub, now)
+		if mask == 0 && !done {
+			continue
+		}
+		for i := 0; i < len(s.Cfg.Subs); i++ {
+			id, slot := s.Cfg.Subs[i].ID, s.Cfg.Subs[i].Slot
+			if mask>>uint(slot)&1 == 0 {
+				continue
+			}
+			if m := &s.Msgs[seq]; m != nil {
+				if s.Cfg.Subs[i].TopicID != m.Topic {
+					continue
+				}
+				m.Pend &^= uint64(1) << uint(slot)
+			}
+			if ss := &s.Subs[id]; ss != nil {
+				delete(ss.Fails, seq)
+				delete(ss.Dead, seq)
+			}
+			n++
+			s.emit(Ev.Acked{Sub: id, Seq: seq})
+		}
+		if done {
+			s.remove(seq)
+		}
+	}
+	return Result{N: n}
+}
+
+// Compact rewrites the live bodies of one mostly-dead segment. Locations
+// are local to a replica, so this is not replicated.
+func (s *State) Compact() bool {
+	n := s.Store.Sparse()
+	if n == 0 {
+		return false
+	}
+	items, err := s.Store.Scan(n)
+	if err != nil {
+		s.Err = err
+		return false
+	}
+	for i := 0; i < len(items); i++ {
+		seq, loc := items[i].Seq, items[i].Loc
+		live := false
+		if m := &s.Msgs[seq]; m != nil {
+			live = m.Loc == loc
+		}
+		if !live {
+			continue
+		}
+		body, rerr := s.Store.Read(loc)
+		if rerr != nil {
+			s.Err = rerr
+			return false
+		}
+		nl, aerr := s.Store.Append(seq, body[:])
+		if aerr != nil {
+			s.Err = aerr
+			return false
+		}
+		s.Store.Free(loc)
+		if m := &s.Msgs[seq]; m != nil {
+			m.Loc = nl
+		}
+	}
+	return true
+}
+
+// Shrink gives memory back after a backlog has drained: a map keeps the
+// size it once needed.
+func (s *State) Shrink() {
+	if s.peak < 8192 || len(s.Msgs)*8 > s.peak {
+		return
+	}
+	s.peak = len(s.Msgs)
+	msgs := map[uint64]Msg{}
+	for seq, m := range s.Msgs {
+		msgs[seq] = m
+	}
+	s.Msgs = move msgs
+	tenants := map[string]Tenant{}
+	for name, t := range s.Tenants {
+		tenants[name] = t
+	}
+	s.Tenants = move tenants
+	s.Events = Vec[Ev]{}
+}
+
+func (s *State) TakeEvents() Vec[Ev] { return mem.Take(&s.Events) }
+
+// Busy reports whether sweeping has anything to look at.
+func (s *const State) Busy() bool { return len(s.Msgs) > 0 || len(s.dedup) > 0 }
+
+// Oldest is when the oldest message sub still needs was published.
+func (s *const State) Oldest(sub uint32, slot uint) int64 {
+	topic := uint32(0)
+	if ss := &s.Subs[sub]; ss != nil {
+		topic = ss.Cfg.TopicID
+	}
+	at := int64(0)
+	for _, m := range s.Msgs {
+		if m.Topic == topic && m.Pend>>slot&1 == 1 && (at == 0 || m.Pub < at) {
+			at = m.Pub
+		}
+	}
+	return at
+}

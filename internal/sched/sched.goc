@@ -1,0 +1,954 @@
+// Package sched decides which message a subscription delivers next. One
+// Sched serves one subscription on one shard; only the shard's leader has
+// it, in memory, rebuilt from the replicated state when leadership moves.
+//
+// The unit of fairness is the tenant (a shop). A tenant with something to
+// deliver has a lane per priority, linked into that priority's ring:
+//
+//   - Deficit round robin between lanes: each visit grants credit in
+//     proportion to the tenant's weight, each delivery costs its size.
+//   - A tenant that just became active is served from a separate list first
+//     (the idea of FQ-CoDel), so one order of a small shop does not wait for a
+//     whole round of a million busy ones. It joins the ordinary list after its
+//     first credit, and an emptied lane passes through the ordinary list
+//     before it is forgotten, so going idle and back buys nothing.
+//   - Occupancy: a tenant holding more than its share of the deliveries in
+//     flight is passed over while others wait. This makes slow consumers'
+//     time fair, not just message counts. Alone, a tenant is never held back.
+//   - A tenant that may not be served (paused, at its cap, out of rate) is
+//     parked off the ring, so it costs nothing until something changes.
+//
+// Every step is O(1) in the number of tenants. An idle tenant has no state.
+// Time is always an argument (milliseconds), so tests and the simulator
+// replay exactly.
+package sched
+
+import (
+	"slices"
+
+	"github.com/qizhanchan/goc-queue/internal/model"
+)
+
+const (
+	quantum    = 2048     // credit per visit at normal weight, in cost units
+	baseCost   = 512      // what a delivery costs besides its bytes
+	maxCost    = 16 << 10 // so one huge message cannot take a hundred rounds to earn
+	minWeight  = 10
+	maxWeight  = 10_000
+	noisySkips = 32
+	none       = uint32(0) // slabs start at 1
+)
+
+const (
+	offRing = uint8(iota)
+	inNew
+	inOld
+	parked
+)
+
+type item struct {
+	seq  uint64
+	due  int64
+	next uint32
+	att  uint32 // failed deliveries so far
+	key  uint32 // the ordering key it belongs to
+	cost uint32
+}
+
+type lane struct {
+	head, tail uint32
+	n          uint32
+	deficit    int32
+	next       uint32 // the next tenant in the ring
+	where      uint8
+}
+
+type tenant struct {
+	name        string
+	lanes       [model.Priorities]lane
+	inflight    int32
+	total       int32 // items queued, delayed or behind an ordering key
+	weight      int32
+	maxInflight int32
+	rate        float32
+	tokens      float32
+	refill      int64
+	paused      bool
+	cooling     int64 // held back until then (a failing push endpoint)
+	active      bool
+	used        bool
+	gen         uint32
+}
+
+type ring struct {
+	newHead, newTail uint32
+	oldHead, oldTail uint32
+	lanes            int
+	avail            int // items in the ring's lanes
+	credit           int
+}
+
+type orderKey struct {
+	name       string
+	tenant     uint32
+	prio       uint8
+	head, tail uint32 // items waiting behind the current one
+}
+
+type lease struct {
+	deadline int64
+	tenant   uint32
+	no       uint32
+	att      uint32
+	key      uint32
+	cost     uint32
+	prio     uint8
+	settling bool // an ack or a dead-letter move is on its way through raft
+	owner    uint64
+	since    int64
+}
+
+const (
+	tLease = uint8(iota)
+	tItem
+	tTenant
+)
+
+type timer struct {
+	at   int64
+	id   uint64 // seq, item or tenant
+	no   uint32 // lease number, or tenant generation
+	ten  uint32
+	kind uint8
+	prio uint8
+}
+
+// Picked is a delivery.
+type Picked struct {
+	Seq     uint64
+	Lease   uint32
+	Attempt uint32
+}
+
+// Action is what the leader has to replicate after a failed delivery.
+type Action struct {
+	Seq      uint64
+	Attempts uint32
+	Dead     bool
+}
+
+type Sched struct {
+	cfg     model.Sub
+	tenants Vec[tenant]
+	freeT   Vec[uint32]
+	byName  map[string]uint32
+	items   Vec[item]
+	freeI   uint32
+	keys    Vec[orderKey]
+	freeK   Vec[uint32]
+	byKey   map[string]uint32
+	leases  map[uint64]lease
+	rings   [model.Priorities]ring
+	timers  Vec[timer]
+	leaseNo uint32
+
+	activeW  int64 // weights of tenants on a ring or with deliveries in flight
+	queued   int   // items not in flight
+	inflight int
+	// Credits are owners whose delivery ended (streams count them).
+	Credits   Vec[uint64]
+	Delivered uint64
+	Expired   uint64
+	Nacked    uint64
+}
+
+func New(cfg model.Sub, firstLease uint32) Sched {
+	s := Sched{cfg: cfg, leaseNo: firstLease}
+	s.tenants = append(s.tenants, tenant{})
+	s.items = append(s.items, item{})
+	s.keys = append(s.keys, orderKey{})
+	return move s
+}
+
+func (s *const Sched) Config() *const model.Sub { return &s.cfg }
+
+// LastLease is the highest lease number given out.
+func (s *const Sched) LastLease() uint32 { return s.leaseNo }
+
+// ---- slabs ----
+
+func (s *Sched) newItem(it item) uint32 {
+	if i := s.freeI; i != none {
+		s.freeI = s.items[i].next
+		s.items[i] = it
+		return i
+	}
+	s.items = append(s.items, it)
+	return uint32(len(s.items) - 1)
+}
+
+func (s *Sched) dropItem(i uint32) {
+	s.items[i].next = s.freeI
+	s.freeI = i
+}
+
+func clampWeight(w int) int32 {
+	if w < minWeight {
+		return minWeight
+	}
+	if w > maxWeight {
+		return maxWeight
+	}
+	return int32(w)
+}
+
+func (s *Sched) tenantOf(name string, now int64, policy func(name string) model.Policy) uint32 {
+	if t := &s.byName[name]; t != nil {
+		return *t
+	}
+	p := policy(name)
+	t := tenant{name: name, used: true}
+	i := uint32(0)
+	if len(s.freeT) > 0 {
+		i = s.freeT.Pop() ?? panic("sched: free list")
+		t.gen = s.tenants[i].gen + 1
+		s.tenants[i] = t
+	} else {
+		s.tenants = append(s.tenants, t)
+		i = uint32(len(s.tenants) - 1)
+	}
+	s.byName[name] = i
+	s.setPolicy(i, &p, now)
+	return i
+}
+
+func (s *Sched) setPolicy(i uint32, p *const model.Policy, now int64) {
+	was := s.tenants[i].active
+	if was {
+		s.activeW -= int64(s.tenants[i].weight)
+	}
+	t := &s.tenants[i]
+	t.weight = clampWeight(p.Weight)
+	t.paused = p.Paused
+	t.maxInflight = int32(p.MaxInflight)
+	if c := int32(s.cfg.MaxTenantInflight); c > 0 && (t.maxInflight == 0 || c < t.maxInflight) {
+		t.maxInflight = c
+	}
+	r := float32(p.DeliverPerSec)
+	if r != t.rate {
+		t.rate = r
+		t.tokens = burst(r)
+		t.refill = now
+	}
+	if was {
+		s.activeW += int64(t.weight)
+	}
+}
+
+func burst(rate float32) float32 {
+	if rate < 1 {
+		return 1
+	}
+	return rate
+}
+
+// Policy applies a changed tenant policy.
+func (s *Sched) Policy(name string, p *const model.Policy, now int64) {
+	i := none
+	if t := &s.byName[name]; t != nil {
+		i = *t
+	}
+	if i != none {
+		s.setPolicy(i, p, now)
+		s.unpark(i, now)
+	}
+}
+
+// Configure applies a changed subscription.
+func (s *Sched) Configure(cfg model.Sub, now int64, policy func(name string) model.Policy) {
+	s.cfg = cfg
+	for i := uint32(1); i < uint32(len(s.tenants)); i++ {
+		if s.tenants[i].used {
+			p := policy(s.tenants[i].name)
+			s.setPolicy(i, &p, now)
+			s.unpark(i, now)
+		}
+	}
+}
+
+// Cool holds a tenant back until a time: its push endpoint is failing.
+func (s *Sched) Cool(name string, until int64) {
+	if t := &s.byName[name]; t != nil {
+		i := *t
+		s.tenants[i].cooling = until
+		s.push(timer{at: until, kind: tTenant, id: uint64(i), no: s.tenants[i].gen})
+	}
+}
+
+// activity keeps activeW, and frees a tenant nothing refers to.
+func (s *Sched) activity(i uint32) {
+	t := &s.tenants[i]
+	on := t.inflight > 0
+	linked := false
+	for c := 0; c < model.Priorities; c++ {
+		w := t.lanes[c].where
+		if w == inNew || w == inOld {
+			on = true
+		}
+		if w != offRing {
+			linked = true
+		}
+	}
+	if on != t.active {
+		t.active = on
+		if on {
+			s.activeW += int64(t.weight)
+		} else {
+			s.activeW -= int64(t.weight)
+		}
+	}
+	if !on && !linked && t.total == 0 && t.used {
+		t.used = false
+		name := t.name
+		t.name = ""
+		delete(s.byName, name)
+		s.freeT.push(i)
+	}
+}
+
+// ---- rings ----
+
+func (s *Sched) linkRing(c int, i uint32, fresh bool) {
+	s.tenants[i].lanes[c].next = none
+	r := &s.rings[c]
+	if fresh {
+		s.tenants[i].lanes[c].where = inNew
+		if r.newTail != none {
+			s.tenants[r.newTail].lanes[c].next = i
+		} else {
+			r.newHead = i
+		}
+		r.newTail = i
+	} else {
+		s.tenants[i].lanes[c].where = inOld
+		if r.oldTail != none {
+			s.tenants[r.oldTail].lanes[c].next = i
+		} else {
+			r.oldHead = i
+		}
+		r.oldTail = i
+	}
+}
+
+// enter puts a lane on the ring.
+func (s *Sched) enter(c int, i uint32, fresh bool) {
+	s.linkRing(c, i, fresh)
+	s.rings[c].lanes++
+	s.rings[c].avail += int(s.tenants[i].lanes[c].n)
+	s.activity(i)
+}
+
+// unlinkHead takes the lane at the head of the new or old list off it.
+func (s *Sched) unlinkHead(c int, fresh bool) {
+	r := &s.rings[c]
+	if fresh {
+		r.newHead = s.tenants[r.newHead].lanes[c].next
+		if r.newHead == none {
+			r.newTail = none
+		}
+	} else {
+		r.oldHead = s.tenants[r.oldHead].lanes[c].next
+		if r.oldHead == none {
+			r.oldTail = none
+		}
+	}
+}
+
+func (s *Sched) leave(c int, i uint32, fresh bool, to uint8) {
+	s.unlinkHead(c, fresh)
+	s.rings[c].lanes--
+	s.rings[c].avail -= int(s.tenants[i].lanes[c].n)
+	s.tenants[i].lanes[c].where = to
+	s.activity(i)
+}
+
+func (s *Sched) unpark(i uint32, now int64) {
+	if !s.tenants[i].used || s.blocked(i, now, false) {
+		return
+	}
+	for c := 0; c < model.Priorities; c++ {
+		if s.tenants[i].lanes[c].where == parked {
+			s.enter(c, i, false)
+		}
+	}
+	s.activity(i)
+}
+
+// blocked reports whether a tenant may not be served now. With arm set it
+// also sets the timer that brings a rate-limited one back.
+func (s *Sched) blocked(i uint32, now int64, arm bool) bool {
+	t := &s.tenants[i]
+	if t.paused || (t.maxInflight > 0 && t.inflight >= t.maxInflight) || t.cooling > now {
+		return true
+	}
+	if t.rate > 0 {
+		t.tokens += t.rate * float32(now-t.refill) / 1000
+		t.refill = now
+		if b := burst(t.rate); t.tokens > b {
+			t.tokens = b
+		}
+		if t.tokens < 1 {
+			at := now + int64((1-t.tokens)*1000/t.rate) + 1
+			gen := t.gen
+			if arm {
+				s.push(timer{at: at, kind: tTenant, id: uint64(i), no: gen})
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// ---- queueing ----
+
+// enqueue makes an item deliverable: now, or when it is due.
+func (s *Sched) enqueue(c int, i uint32, it uint32, now int64) {
+	if s.items[it].due > now {
+		s.push(timer{at: s.items[it].due, kind: tItem, id: uint64(it), ten: i, prio: uint8(c)})
+		return
+	}
+	s.items[it].next = none
+	l := &s.tenants[i].lanes[c]
+	if l.tail != none {
+		s.items[l.tail].next = it
+	} else {
+		l.head = it
+	}
+	l.tail = it
+	l.n++
+	switch l.where {
+	case offRing:
+		l.deficit = quantum * s.tenants[i].weight / model.NormalWeight
+		s.enter(c, i, true)
+	case inNew, inOld:
+		s.rings[c].avail++
+	}
+}
+
+func cost(bytes int) uint32 {
+	n := baseCost + bytes
+	if n > maxCost {
+		n = maxCost
+	}
+	return uint32(n)
+}
+
+// Add queues a message. attempts is how often its delivery failed already.
+func (s *Sched) Add(now int64, seq uint64, name, key string, prio uint8, due int64, bytes int, attempts uint32, policy func(name string) model.Policy) {
+	c := int(prio)
+	if c >= model.Priorities {
+		c = model.Priorities - 1
+	}
+	i := s.tenantOf(name, now, policy)
+	s.tenants[i].total++
+	s.queued++
+	it := s.newItem(item{seq: seq, due: due, att: attempts, cost: cost(bytes)})
+	if s.cfg.Ordered && key != "" {
+		kn := name + "\x00" + key
+		cur := none
+		if k := &s.byKey[kn]; k != nil {
+			cur = *k
+		}
+		if cur != none {
+			s.items[it].key = cur
+			k := &s.keys[cur]
+			if k.tail != none {
+				s.items[k.tail].next = it
+			} else {
+				k.head = it
+			}
+			k.tail = it
+			return
+		}
+		nk := orderKey{name: kn, tenant: i, prio: uint8(c)}
+		if len(s.freeK) > 0 {
+			cur = s.freeK.Pop() ?? panic("sched: free list")
+			s.keys[cur] = nk
+		} else {
+			s.keys = append(s.keys, nk)
+			cur = uint32(len(s.keys) - 1)
+		}
+		s.byKey[kn] = cur
+		s.items[it].key = cur
+	}
+	s.enqueue(c, i, it, now)
+}
+
+// advance lets the next message of an ordering key go once the current one
+// is settled.
+func (s *Sched) advance(key uint32, now int64) {
+	if key == none {
+		return
+	}
+	it := s.keys[key].head
+	if it == none {
+		delete(s.byKey, s.keys[key].name)
+		s.keys[key].name = ""
+		s.freeK.push(key)
+		return
+	}
+	s.keys[key].head = s.items[it].next
+	if s.keys[key].head == none {
+		s.keys[key].tail = none
+	}
+	s.enqueue(int(s.keys[key].prio), s.keys[key].tenant, it, now)
+}
+
+// ---- picking ----
+
+// class chooses the priority to serve: high ones first, but each only for
+// its credit, so low ones keep moving.
+func (s *Sched) class() int {
+	for round := 0; round < 2; round++ {
+		for c := 0; c < model.Priorities; c++ {
+			if s.rings[c].avail > 0 && s.rings[c].credit > 0 {
+				return c
+			}
+		}
+		s.rings[0].credit = 16
+		s.rings[1].credit = 4
+		s.rings[2].credit = 1
+	}
+	return -1
+}
+
+// noisy reports that a tenant holds more than its share of what is in
+// flight.
+func (s *const Sched) noisy(i uint32) bool {
+	t := &s.tenants[i]
+	if t.inflight <= 2 || s.activeW <= 0 {
+		return false
+	}
+	fair := int64(s.inflight) * int64(t.weight) / s.activeW
+	return int64(t.inflight) > fair+fair/2+2
+}
+
+// Next picks a delivery, nil when nothing can go now. pending says whether
+// a message still needs delivering (a late ack may have settled it while
+// it was queued again). ackMs is the lease; owner is told in Credits when
+// the delivery ends.
+func (s *Sched) Next(now int64, ackMs int64, owner uint64, pending func(seq uint64) bool) ?Picked {
+	for {
+		c := s.class()
+		if c < 0 {
+			s.trim()
+			return nil
+		}
+		if p := s.serve(c, now, ackMs, owner, pending); p != nil {
+			s.rings[c].credit--
+			return p
+		}
+	}
+}
+
+func (s *Sched) serve(c int, now, ackMs int64, owner uint64, pending func(seq uint64) bool) ?Picked {
+	skips := 0
+	for s.rings[c].avail > 0 {
+		fresh := s.rings[c].newHead != none
+		i := s.rings[c].oldHead
+		if fresh {
+			i = s.rings[c].newHead
+		}
+		if s.tenants[i].lanes[c].n == 0 {
+			if fresh {
+				s.unlinkHead(c, true)
+				s.linkRing(c, i, false)
+			} else {
+				s.leave(c, i, false, offRing)
+			}
+			continue
+		}
+		if s.blocked(i, now, true) {
+			s.leave(c, i, fresh, parked)
+			continue
+		}
+		if s.tenants[i].lanes[c].deficit <= 0 {
+			s.tenants[i].lanes[c].deficit += quantum * s.tenants[i].weight / model.NormalWeight
+			s.unlinkHead(c, fresh)
+			s.linkRing(c, i, false)
+			continue
+		}
+		if skips < noisySkips && skips < s.rings[c].lanes-1 && s.noisy(i) {
+			skips++
+			s.unlinkHead(c, fresh)
+			s.linkRing(c, i, false)
+			continue
+		}
+		it := s.tenants[i].lanes[c].head
+		l := &s.tenants[i].lanes[c]
+		l.head = s.items[it].next
+		if l.head == none {
+			l.tail = none
+		}
+		l.n--
+		s.rings[c].avail--
+		s.queued--
+		x := s.items[it]
+		s.dropItem(it)
+		s.tenants[i].total--
+		if !pending(x.seq) || &s.leases[x.seq] != nil {
+			s.advance(x.key, now)
+			continue
+		}
+		t := &s.tenants[i]
+		t.lanes[c].deficit -= int32(x.cost)
+		if t.rate > 0 {
+			t.tokens -= 1
+		}
+		t.inflight++
+		s.inflight++
+		s.leaseNo++
+		no := s.leaseNo
+		s.leases[x.seq] = lease{deadline: now + ackMs, tenant: i, no: no, att: x.att, key: x.key, cost: x.cost, prio: uint8(c), owner: owner, since: now}
+		s.push(timer{at: now + ackMs, kind: tLease, id: x.seq, no: no})
+		s.activity(i)
+		s.Delivered++
+		return Picked{Seq: x.seq, Lease: no, Attempt: x.att + 1}
+	}
+	return nil
+}
+
+// ---- settling ----
+
+// Settle checks an ack against its lease and marks the lease settling, so
+// it does not expire while the ack is replicated. strict (exactly-once)
+// accepts only the current lease; otherwise any ack counts.
+func (s *Sched) Settle(seq uint64, no uint32, strict bool) bool {
+	if l := &s.leases[seq]; l != nil {
+		if l.no == no {
+			if strict && l.settling {
+				return false
+			}
+			l.settling = true
+			return true
+		}
+	}
+	return !strict
+}
+
+// Unsettle takes Settle back when the ack could not be proposed.
+func (s *Sched) Unsettle(seq uint64) {
+	expired := false
+	no := uint32(0)
+	at := int64(0)
+	if l := &s.leases[seq]; l != nil {
+		l.settling = false
+		no, at, expired = l.no, l.deadline, true
+	}
+	if expired {
+		s.push(timer{at: at, kind: tLease, id: seq, no: no})
+	}
+}
+
+// finish ends a delivery and returns what it was.
+func (s *Sched) finish(seq uint64) ?lease {
+	taken := s.leases.Take(seq)
+	if taken == nil {
+		return nil
+	}
+	l := taken
+	s.inflight--
+	s.tenants[l.tenant].inflight--
+	if l.owner != 0 {
+		s.Credits.push(l.owner)
+	}
+	return l
+}
+
+// Done tells that a message is settled for good: acked, dead or expired.
+func (s *Sched) Done(seq uint64, now int64) {
+	if l := s.finish(seq); l != nil {
+		s.advance(l.key, now)
+		s.unpark(l.tenant, now)
+		s.activity(l.tenant)
+	}
+	// Otherwise it is queued or delayed: Next drops it when it gets there.
+	s.trim()
+}
+
+// trim forgets the emptied lanes when nothing waits: no visit will come to
+// do it.
+func (s *Sched) trim() {
+	for c := 0; c < model.Priorities; c++ {
+		if s.rings[c].avail > 0 {
+			continue
+		}
+		for s.rings[c].newHead != none {
+			s.leave(c, s.rings[c].newHead, true, offRing)
+		}
+		for s.rings[c].oldHead != none {
+			s.leave(c, s.rings[c].oldHead, false, offRing)
+		}
+	}
+}
+
+// Extend moves a lease's deadline. False when the lease is not current.
+func (s *Sched) Extend(seq uint64, no uint32, now, ms int64) bool {
+	at := now + ms
+	sooner := false
+	if l := &s.leases[seq]; l != nil {
+		if l.no != no || l.settling {
+			return false
+		}
+		sooner = at < l.deadline
+		l.deadline = at
+	} else {
+		return false
+	}
+	if sooner {
+		s.push(timer{at: at, kind: tLease, id: seq, no: no})
+	}
+	return true
+}
+
+// Fail ends a delivery that did not work. The message is queued again after
+// its backoff (delayMs when not negative). What to replicate is returned;
+// nil when the lease is not current.
+func (s *Sched) Fail(seq uint64, no uint32, now, delayMs int64) ?Action {
+	att := uint32(0)
+	if l := &s.leases[seq]; l != nil {
+		if l.no != no || l.settling {
+			return nil
+		}
+		att = l.att + 1
+		if s.cfg.MaxAttempts > 0 && int(att) >= s.cfg.MaxAttempts {
+			// Held until the move to the dead letters commits (Done).
+			l.settling = true
+			return Action{Seq: seq, Attempts: att, Dead: true}
+		}
+	} else {
+		return nil
+	}
+	l := s.finish(seq) ?? panic("sched: lease")
+	wait := delayMs
+	if wait < 0 {
+		wait = s.backoff(seq, att)
+	}
+	s.tenants[l.tenant].total++
+	s.queued++
+	it := s.newItem(item{seq: seq, due: now + wait, att: att, key: l.key, cost: l.cost})
+	s.enqueue(int(l.prio), l.tenant, it, now)
+	s.unpark(l.tenant, now)
+	s.activity(l.tenant)
+	return Action{Seq: seq, Attempts: att}
+}
+
+// backoff doubles per failure up to the maximum, less up to a quarter so a
+// failed batch does not come back as one.
+func (s *const Sched) backoff(seq uint64, att uint32) int64 {
+	ms := s.cfg.MinBackoffMs
+	for k := uint32(1); k < att && ms < s.cfg.MaxBackoffMs; k++ {
+		ms *= 2
+	}
+	if ms > s.cfg.MaxBackoffMs {
+		ms = s.cfg.MaxBackoffMs
+	}
+	h := (seq*0x9E3779B97F4A7C15 + uint64(att)) >> 40
+	return ms - ms/4*int64(h&1023)/1024
+}
+
+// Tick runs the timers due at now: expired leases, delayed messages, rate
+// limits. The returned actions are to be replicated.
+func (s *Sched) Tick(now int64) Vec[Action] {
+	var out Vec[Action]
+	for len(s.timers) > 0 && s.timers[0].at <= now {
+		t := s.pop()
+		switch t.kind {
+		case tItem:
+			s.items[uint32(t.id)].due = 0
+			s.enqueue(int(t.prio), t.ten, uint32(t.id), now)
+		case tTenant:
+			i := uint32(t.id)
+			if s.tenants[i].gen == t.no {
+				s.unpark(i, now)
+			}
+		default:
+			at := int64(-1)
+			if l := &s.leases[t.id]; l != nil {
+				if l.no == t.no && !l.settling {
+					at = l.deadline
+				}
+			}
+			if at < 0 {
+				continue
+			}
+			if at > now {
+				s.push(timer{at: at, kind: tLease, id: t.id, no: t.no})
+				continue
+			}
+			s.Expired++
+			if a := s.Fail(t.id, t.no, now, -1); a != nil {
+				out = append(out, a)
+			}
+		}
+	}
+	return move out
+}
+
+// NextTimer is when Tick has something to do, 0 when never.
+func (s *const Sched) NextTimer() int64 {
+	if len(s.timers) == 0 {
+		return 0
+	}
+	return s.timers[0].at
+}
+
+func (s *Sched) push(t timer) {
+	if len(s.timers) >= 4096 && len(s.timers) > 4*(len(s.leases)+s.queued) {
+		s.prune()
+	}
+	s.timers = append(s.timers, t)
+	s.up(len(s.timers) - 1)
+}
+
+// prune drops the timers of leases that ended: every acked delivery leaves
+// one behind until its deadline.
+func (s *Sched) prune() {
+	var keep Vec[timer]
+	for _, t := range s.timers {
+		if t.kind == tLease {
+			live := false
+			if l := &s.leases[t.id]; l != nil {
+				live = l.no == t.no
+			}
+			if !live {
+				continue
+			}
+		}
+		keep = append(keep, t)
+	}
+	slices.SortFunc(keep[:], func(a, b timer) int {
+		if a.at < b.at {
+			return -1
+		}
+		if a.at > b.at {
+			return 1
+		}
+		return 0
+	})
+	s.timers = move keep // sorted is a heap
+}
+
+func (s *Sched) up(i int) {
+	for i > 0 {
+		p := (i - 1) / 2
+		if s.timers[p].at <= s.timers[i].at {
+			break
+		}
+		s.timers[p], s.timers[i] = s.timers[i], s.timers[p]
+		i = p
+	}
+}
+
+func (s *Sched) pop() timer {
+	top := s.timers[0]
+	last := s.timers.Pop() ?? panic("sched: no timer")
+	n := len(s.timers)
+	if n > 0 {
+		s.timers[0] = last
+		i := 0
+		for {
+			k := 2*i + 1
+			if k >= n {
+				break
+			}
+			if k+1 < n && s.timers[k+1].at < s.timers[k].at {
+				k++
+			}
+			if s.timers[i].at <= s.timers[k].at {
+				break
+			}
+			s.timers[k], s.timers[i] = s.timers[i], s.timers[k]
+			i = k
+		}
+	}
+	return top
+}
+
+// ---- what others see ----
+
+// Avail is how many messages could go now.
+func (s *const Sched) Avail() int {
+	n := 0
+	for c := 0; c < model.Priorities; c++ {
+		n += s.rings[c].avail
+	}
+	return n
+}
+
+// Weight is the weight of the tenants waiting to be served: what this shard
+// should get of the subscription's consumers, relative to other shards.
+func (s *const Sched) Weight() int64 {
+	if s.Avail() == 0 {
+		return 0
+	}
+	if s.activeW < 1 {
+		return 1
+	}
+	return s.activeW
+}
+
+func (s *const Sched) Inflight() int { return s.inflight }
+
+func (s *const Sched) Queued() int { return s.queued }
+
+// TenantCount is the number of micro queues with state.
+func (s *const Sched) TenantCount() int { return len(s.byName) }
+
+type TenantStat struct {
+	Tenant   string `json:"tenant"`
+	Backlog  int    `json:"backlog"`
+	Inflight int    `json:"inflight"`
+	Held     bool   `json:"held"`
+}
+
+func (s *const Sched) stat(i uint32) TenantStat {
+	t := &s.tenants[i]
+	held := false
+	for c := 0; c < model.Priorities; c++ {
+		if t.lanes[c].where == parked {
+			held = true
+		}
+	}
+	return TenantStat{Tenant: t.name, Backlog: int(t.total), Inflight: int(t.inflight), Held: held}
+}
+
+func (s *const Sched) Tenant(name string) TenantStat {
+	i := s.byName[name]
+	if i == none {
+		return TenantStat{Tenant: name}
+	}
+	return s.stat(i)
+}
+
+// Top lists the tenants with the most waiting.
+func (s *const Sched) Top(n int) Vec[TenantStat] {
+	var out Vec[TenantStat]
+	for i := uint32(1); i < uint32(len(s.tenants)); i++ {
+		if s.tenants[i].used {
+			out = append(out, s.stat(i))
+			if len(out) >= 4*n+64 {
+				top(&out, n)
+			}
+		}
+	}
+	top(&out, n)
+	return move out
+}
+
+func top(v *Vec[TenantStat], n int) {
+	slices.SortFunc((*v)[:], func(a, b TenantStat) int { return b.Backlog + b.Inflight - a.Backlog - a.Inflight })
+	if len(*v) > n {
+		v.Truncate(n)
+	}
+}

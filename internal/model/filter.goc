@@ -1,0 +1,249 @@
+package model
+
+import "fmt"
+
+// Subscription filters over message attributes, the shape Pub/Sub uses:
+//
+//	attributes.type = "order.paid" AND NOT attributes:test
+//	hasPrefix(attributes.region, "eu-") OR attributes.vip != "0"
+
+type nodeKind enum {
+	Has   string
+	Eq    struct{ K, V string }
+	Ne    struct{ K, V string }
+	Pre   struct{ K, V string }
+	And   struct{ L, R int }
+	Or    struct{ L, R int }
+	Not   int
+}
+
+// Filter is a compiled expression: nodes refer to each other by index.
+type Filter struct {
+	nodes Vec[nodeKind]
+	root  int
+}
+
+type Attr struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+type fparser struct {
+	s     string
+	pos   int
+	nodes Vec[nodeKind]
+	err   string
+	depth int
+}
+
+// ParseFilter compiles s; an empty filter matches everything.
+func ParseFilter(s string) (Filter, error) {
+	p := fparser{s: s}
+	p.space()
+	if p.pos == len(s) {
+		return Filter{root: -1}, nil
+	}
+	if len(s) > 1024 {
+		return _, fmt.Errorf("filter: longer than 1024 bytes")
+	}
+	r := p.or()
+	p.space()
+	if p.err == "" && p.pos != len(s) {
+		p.err = "unexpected text"
+	}
+	if p.err != "" {
+		return _, fmt.Errorf("filter: %s at offset %d", p.err, p.pos)
+	}
+	return Filter{nodes: move p.nodes, root: r}, nil
+}
+
+// MatchAll is the empty filter.
+func MatchAll() Filter { return Filter{root: -1} }
+
+func (p *fparser) space() {
+	for p.pos < len(p.s) && (p.s[p.pos] == ' ' || p.s[p.pos] == '\t' || p.s[p.pos] == '\n') {
+		p.pos++
+	}
+}
+
+func isWord(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-'
+}
+
+// word takes the keyword w if it is next.
+func (p *fparser) word(w string) bool {
+	p.space()
+	end := p.pos + len(w)
+	if end > len(p.s) || p.s[p.pos:end] != w || (isWord(w[len(w)-1]) && end < len(p.s) && isWord(p.s[end])) {
+		return false
+	}
+	p.pos = end
+	return true
+}
+
+func (p *fparser) add(n nodeKind) int {
+	p.nodes = append(p.nodes, n)
+	return len(p.nodes) - 1
+}
+
+func (p *fparser) or() int {
+	l := p.and()
+	for p.err == "" && p.word("OR") {
+		r := p.and()
+		l = p.add(nodeKind.Or{L: l, R: r})
+	}
+	return l
+}
+
+func (p *fparser) and() int {
+	l := p.unary()
+	for p.err == "" && p.word("AND") {
+		r := p.unary()
+		l = p.add(nodeKind.And{L: l, R: r})
+	}
+	return l
+}
+
+func (p *fparser) unary() int {
+	p.depth++
+	defer func() { p.depth-- }()
+	if p.depth > 50 {
+		p.err = "nested too deeply"
+		return 0
+	}
+	if p.word("NOT") {
+		x := p.unary()
+		return p.add(nodeKind.Not(x))
+	}
+	if p.word("(") {
+		x := p.or()
+		if !p.word(")") {
+			p.fail("missing )")
+		}
+		return x
+	}
+	if p.word("hasPrefix") {
+		if !p.word("(") || !p.word("attributes") || !p.word(".") {
+			p.fail("hasPrefix takes (attributes.key, \"prefix\")")
+			return 0
+		}
+		k := p.key()
+		if !p.word(",") {
+			p.fail("missing ,")
+		}
+		v := p.str()
+		if !p.word(")") {
+			p.fail("missing )")
+		}
+		return p.add(nodeKind.Pre{K: k, V: v})
+	}
+	if !p.word("attributes") {
+		p.fail("expected attributes")
+		return 0
+	}
+	if p.word(":") {
+		h := p.key()
+		return p.add(nodeKind.Has(h))
+	}
+	if !p.word(".") {
+		p.fail("expected . or :")
+		return 0
+	}
+	k := p.key()
+	if p.word("!=") {
+		v := p.str()
+		return p.add(nodeKind.Ne{K: k, V: v})
+	}
+	if p.word("=") {
+		v := p.str()
+		return p.add(nodeKind.Eq{K: k, V: v})
+	}
+	p.fail("expected = or !=")
+	return 0
+}
+
+func (p *fparser) fail(msg string) {
+	if p.err == "" {
+		p.err = msg
+	}
+}
+
+func (p *fparser) key() string {
+	p.space()
+	if p.pos < len(p.s) && p.s[p.pos] == '"' {
+		return p.str()
+	}
+	from := p.pos
+	for p.pos < len(p.s) && isWord(p.s[p.pos]) {
+		p.pos++
+	}
+	if from == p.pos {
+		p.fail("expected a key")
+	}
+	return p.s[from:p.pos]
+}
+
+func (p *fparser) str() string {
+	p.space()
+	if p.pos >= len(p.s) || p.s[p.pos] != '"' {
+		p.fail("expected a string")
+		return ""
+	}
+	p.pos++
+	var out Vec[byte]
+	for p.pos < len(p.s) {
+		c := p.s[p.pos]
+		p.pos++
+		if c == '"' {
+			return string(move out)
+		}
+		if c == '\\' && p.pos < len(p.s) {
+			c = p.s[p.pos]
+			p.pos++
+		}
+		out.push(c)
+	}
+	p.fail("unterminated string")
+	return ""
+}
+
+func lookup(attrs []const Attr, k string) (string, bool) {
+	for i := 0; i < len(attrs); i++ {
+		if attrs[i].Key == k {
+			return attrs[i].Value, true
+		}
+	}
+	return "", false
+}
+
+func (f *const Filter) Empty() bool { return f.root < 0 }
+
+func (f *const Filter) Match(attrs []const Attr) bool {
+	if f.root < 0 {
+		return true
+	}
+	return f.eval(f.root, attrs)
+}
+
+func (f *const Filter) eval(i int, attrs []const Attr) bool {
+	switch n := f.nodes[i].(type) {
+	case nodeKind.Has:
+		_, ok := lookup(attrs, n)
+		return ok
+	case nodeKind.Eq:
+		v, ok := lookup(attrs, n.K)
+		return ok && v == n.V
+	case nodeKind.Ne:
+		v, ok := lookup(attrs, n.K)
+		return !ok || v != n.V
+	case nodeKind.Pre:
+		v, ok := lookup(attrs, n.K)
+		return ok && len(v) >= len(n.V) && v[:len(n.V)] == n.V
+	case nodeKind.And:
+		return f.eval(n.L, attrs) && f.eval(n.R, attrs)
+	case nodeKind.Or:
+		return f.eval(n.L, attrs) || f.eval(n.R, attrs)
+	case nodeKind.Not:
+		return !f.eval(n, attrs)
+	}
+}

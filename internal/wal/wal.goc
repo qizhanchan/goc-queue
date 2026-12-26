@@ -1,0 +1,373 @@
+// Package wal is the log one worker shares among all the raft groups it
+// runs: one file stream, so one fsync covers whatever every group wrote in a
+// round of the worker's loop.
+//
+// A record is [u32 length][u32 crc32(payload)][payload], little endian; the
+// payload is a kind, the group and a body. A torn record at the end of the
+// last segment (a crash mid-write) is cut off on open; anywhere else it is
+// an error.
+package wal
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"mem"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/qizhanchan/goc-leap/open-pkg/raft"
+
+	"github.com/qizhanchan/goc-queue/internal/codec"
+)
+
+const (
+	recEntries = 1 // entries; one at or below the last index replaces the tail
+	recHard    = 2 // term, vote, commit
+	recReset   = 3 // the group's log restarts after an index (snapshot installed)
+	recDrop    = 4 // the group left this node
+)
+
+const DefaultSegmentBytes = int64(64 << 20)
+
+var ErrCorrupt = errors.New("wal: corrupt log")
+
+type segment struct {
+	n    uint64
+	path string
+	// last is the highest entry index each group has in the segment.
+	last map[uint64]uint64
+	size int64
+}
+
+// GroupLog is what recovery found for one group.
+type GroupLog struct {
+	Hard    raft.HardState
+	Entries Vec[raft.Log]
+}
+
+type WAL struct {
+	dir      string
+	segBytes int64
+	segs     Vec[segment]
+	cur      ?os.File
+	buf      Vec[byte]
+	hard     map[uint64]raft.HardState
+	// Syncs counts fsyncs, for metrics.
+	Syncs uint64
+	Bytes uint64
+}
+
+// SyncDir makes a directory's entries durable.
+func SyncDir(dir string) {
+	if f, err := os.Open(dir); err == nil {
+		_ = f.Sync()
+		_ = f.Close()
+	}
+}
+
+// WriteFileAtomic replaces path with data, durably.
+func WriteFileAtomic(path string, data []const byte) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, werr := f.Write(data); werr != nil {
+		return werr
+	}
+	if serr := f.Sync(); serr != nil {
+		return serr
+	}
+	if cerr := f.Close(); cerr != nil {
+		return cerr
+	}
+	if rerr := os.Rename(tmp, path); rerr != nil {
+		return rerr
+	}
+	SyncDir(filepath.Dir(path))
+	return nil
+}
+
+func segPath(dir string, n uint64) string {
+	return filepath.Join(dir, fmt.Sprintf("%016d.wal", n))
+}
+
+func putRecord(out *Vec[byte], payload []const byte) {
+	codec.PutU32(out, uint32(len(payload)))
+	codec.PutU32(out, crc32.ChecksumIEEE(payload))
+	*out = append(*out, payload...)
+}
+
+// Open reads the log in dir, created if missing.
+func Open(dir string, segBytes int64) (WAL, map[uint64]GroupLog, error) {
+	if segBytes <= 0 {
+		segBytes = DefaultSegmentBytes
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return _, _, err
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return _, _, err
+	}
+	var nums Vec[uint64]
+	for _, e := range ents {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".wal") {
+			continue
+		}
+		if n, perr := strconv.ParseUint(strings.TrimSuffix(name, ".wal"), 10, 64); perr == nil {
+			nums = append(nums, n)
+		}
+	}
+	slices.Sort(nums[:])
+	w := WAL{dir: dir, segBytes: segBytes}
+	groups := map[uint64]GroupLog{}
+	for k := 0; k < len(nums); k++ {
+		path := segPath(dir, nums[k])
+		data, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return _, _, rerr
+		}
+		sg := segment{n: nums[k], path: path, last: map[uint64]uint64{}}
+		off := 0
+		for off < len(data) {
+			n := 0
+			if len(data)-off >= 8 {
+				n = int(binary.LittleEndian.Uint32(data[off:]))
+			}
+			if len(data)-off < 8 || n > len(data)-off-8 || crc32.ChecksumIEEE(data[off+8:off+8+n]) != binary.LittleEndian.Uint32(data[off+4:]) {
+				if k != len(nums)-1 {
+					return _, _, fmt.Errorf("%w: %s at %d", ErrCorrupt, path, off)
+				}
+				f, oerr := os.OpenFile(path, os.O_RDWR, 0)
+				if oerr != nil {
+					return _, _, oerr
+				}
+				_ = f.Truncate(int64(off))
+				_ = f.Sync()
+				break
+			}
+			if !replay(data[off+8:off+8+n], &groups, &sg) {
+				return _, _, fmt.Errorf("%w: %s at %d", ErrCorrupt, path, off)
+			}
+			off += 8 + n
+		}
+		sg.size = int64(off)
+		w.segs = append(w.segs, move sg)
+	}
+	for g, gl := range groups {
+		w.hard[g] = gl.Hard
+	}
+	return move w, move groups, nil
+}
+
+func replay(p []const byte, groups *map[uint64]GroupLog, sg *segment) bool {
+	d := codec.NewDec(p)
+	kind := d.B()
+	g := d.U()
+	if kind == recDrop {
+		delete(*groups, g)
+		delete(sg.last, g)
+		return d.Done()
+	}
+	var gl GroupLog
+	if old := groups.Take(g); old != nil {
+		gl = move old
+	}
+	switch kind {
+	case recHard:
+		gl.Hard = raft.HardState{Term: d.U(), Vote: raft.ServerID(d.Str()), Commit: d.U()}
+	case recReset:
+		_ = d.U()
+		gl.Entries.Clear()
+	case recEntries:
+		n := d.Count()
+		for i := 0; i < n && !d.Bad(); i++ {
+			idx := d.U()
+			term := d.U()
+			typ := raft.LogType(d.B())
+			data := d.Bytes()
+			if len(gl.Entries) > 0 {
+				first := gl.Entries[0].Index
+				if idx <= first {
+					gl.Entries.Clear()
+				} else if idx <= first+uint64(len(gl.Entries))-1 {
+					gl.Entries.Truncate(int(idx - first))
+				} else if idx != first+uint64(len(gl.Entries)) {
+					// A gap: the group restarted past a snapshot.
+					gl.Entries.Clear()
+				}
+			}
+			gl.Entries = append(gl.Entries, raft.Log{Index: idx, Term: term, Type: typ, Data: move data})
+			sg.last[g] = idx
+		}
+	default:
+		return false
+	}
+	(*groups)[g] = move gl
+	return d.Done()
+}
+
+func (w *WAL) begin(kind byte, g uint64) Vec[byte] {
+	var p Vec[byte]
+	p.push(kind)
+	codec.PutU(&p, g)
+	return move p
+}
+
+// Append buffers entries of group g; they are durable after Flush.
+func (w *WAL) Append(g uint64, ents []const raft.Log) {
+	if len(ents) == 0 {
+		return
+	}
+	p := w.begin(recEntries, g)
+	codec.PutU(&p, uint64(len(ents)))
+	for i := 0; i < len(ents); i++ {
+		e := &ents[i]
+		codec.PutU(&p, e.Index)
+		codec.PutU(&p, e.Term)
+		p.push(byte(e.Type))
+		codec.PutBytes(&p, e.Data[:])
+	}
+	w.room()
+	putRecord(&w.buf, p[:])
+	last := ents[len(ents)-1].Index
+	k := len(w.segs) - 1
+	if last > w.segs[k].last[g] {
+		w.segs[k].last[g] = last
+	}
+}
+
+// Hard buffers group g's hard state.
+func (w *WAL) Hard(g uint64, hs *const raft.HardState) {
+	w.hard[g] = *hs
+	w.room()
+	w.putHard(g, hs)
+}
+
+func (w *WAL) putHard(g uint64, hs *const raft.HardState) {
+	p := w.begin(recHard, g)
+	codec.PutU(&p, hs.Term)
+	codec.PutStr(&p, string(hs.Vote))
+	codec.PutU(&p, hs.Commit)
+	putRecord(&w.buf, p[:])
+}
+
+// Reset records that group g's log restarts after index.
+func (w *WAL) Reset(g uint64, index uint64) {
+	p := w.begin(recReset, g)
+	codec.PutU(&p, index)
+	w.room()
+	putRecord(&w.buf, p[:])
+}
+
+// Drop forgets group g.
+func (w *WAL) Drop(g uint64) {
+	delete(w.hard, g)
+	for i := 0; i < len(w.segs); i++ {
+		delete(w.segs[i].last, g)
+	}
+	p := w.begin(recDrop, g)
+	w.room()
+	putRecord(&w.buf, p[:])
+}
+
+// room makes sure there is a segment to account to. Rotation happens in
+// Flush, between batches.
+func (w *WAL) room() {
+	if len(w.segs) == 0 {
+		w.segs = append(w.segs, segment{n: 1, path: segPath(w.dir, 1), last: map[uint64]uint64{}})
+	}
+}
+
+func (w *WAL) Pending() bool { return len(w.buf) > 0 }
+
+// Flush writes what was buffered and fsyncs it.
+func (w *WAL) Flush() error {
+	if len(w.buf) == 0 {
+		return nil
+	}
+	k := len(w.segs) - 1
+	if w.cur == nil {
+		f, err := os.OpenFile(w.segs[k].path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return err
+		}
+		SyncDir(w.dir)
+		w.cur = move f
+	}
+	if w.cur != nil {
+		if _, err := w.cur.Write(w.buf[:]); err != nil {
+			return err
+		}
+		if err := w.cur.Sync(); err != nil {
+			return err
+		}
+	}
+	w.Syncs++
+	w.Bytes += uint64(len(w.buf))
+	w.segs[k].size += int64(len(w.buf))
+	w.buf.Clear()
+	if w.segs[k].size >= w.segBytes {
+		return w.rotate()
+	}
+	return nil
+}
+
+// rotate starts a segment. It opens with every group's hard state, so older
+// segments matter only for their entries.
+func (w *WAL) rotate() error {
+	if f := mem.Take(&w.cur); f != nil {
+		var ff os.File = move f
+		_ = ff.Close()
+	}
+	n := w.segs[len(w.segs)-1].n + 1
+	w.segs = append(w.segs, segment{n: n, path: segPath(w.dir, n), last: map[uint64]uint64{}})
+	var gs Vec[uint64]
+	for g, _ := range w.hard {
+		gs = append(gs, g)
+	}
+	slices.Sort(gs[:])
+	for _, g := range gs {
+		hs := w.hard[g]
+		w.putHard(g, &hs)
+	}
+	return w.Flush()
+}
+
+// Release deletes the oldest segments whose entries are all covered by the
+// groups' snapshots (snap: group -> snapshot index).
+func (w *WAL) Release(snap *const map[uint64]uint64) {
+	for len(w.segs) > 1 {
+		for g, last := range w.segs[0].last {
+			if last > (*snap)[g] {
+				return
+			}
+		}
+		s := w.segs.Remove(0)
+		_ = os.Remove(s.path)
+	}
+}
+
+// Segments is the number of files.
+func (w *const WAL) Segments() int { return len(w.segs) }
+
+// Laggards are the groups that keep the oldest segment alive: a worker
+// snapshots them when too many segments pile up.
+func (w *const WAL) Laggards(snap *const map[uint64]uint64) Vec[uint64] {
+	var out Vec[uint64]
+	if len(w.segs) > 0 {
+		for g, last := range w.segs[0].last {
+			if last > (*snap)[g] {
+				out = append(out, g)
+			}
+		}
+	}
+	return move out
+}

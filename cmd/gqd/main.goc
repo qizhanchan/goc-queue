@@ -1,0 +1,185 @@
+// Command gqd is a goc-queue node.
+//
+//	gqd -dir data                                   one node, on loopback
+//	gqd -id n1 -dir d1 -http :8081 -rpc 10.0.0.1:9081 \
+//	    -peers n1=10.0.0.1:9081,n2=10.0.0.2:9081,n3=10.0.0.3:9081
+//	gqd -id n4 -dir d4 -rpc 10.0.0.4:9081 -join 10.0.0.1:9081
+//
+// Secrets come only from the environment: GQ_API_TOKEN (clients),
+// GQ_ADMIN_TOKEN (configuration; the same as the API token when unset),
+// GQ_CLUSTER_TOKEN (between nodes), GQ_PUSH_KEY (signs push requests).
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+	"os/signal"
+	"queue"
+	"strings"
+	"sync"
+	"syscall"
+	"thread"
+	"time"
+
+	"exec"
+
+	"github.com/qizhanchan/goc-queue/internal/api"
+	"github.com/qizhanchan/goc-queue/internal/broker"
+	"github.com/qizhanchan/goc-queue/internal/meta"
+)
+
+const version = "0.1.0"
+
+func main() {
+	if err := run(); err != nil {
+		e := os.Stderr()
+		_, _ = e.WriteString("gqd: " + err.Error() + "\n")
+		os.Exit(1)
+	}
+}
+
+func loopback(addr string) bool {
+	return strings.HasPrefix(addr, "127.") || strings.HasPrefix(addr, "localhost:") || strings.HasPrefix(addr, "[::1]:")
+}
+
+type flags struct {
+	id string
+	dir string
+	httpAddr string
+	rpc string
+	advRPC string
+	advHTTP string
+	peers string
+	join string
+	shards int
+	replicas int
+	workers int
+	maxMessages int
+	walSegment int
+	loops int
+	insecure bool
+	show bool
+}
+
+func parse(args []const string) (flags, error) {
+	var f flags
+	fs := flag.NewFlagSet("gqd", flag.ExitOnError)
+	fs.StringVar(&f.id, "id", "n1", "this node's id; never reuse one after losing its data")
+	fs.StringVar(&f.dir, "dir", "data", "data directory")
+	fs.StringVar(&f.httpAddr, "http", "127.0.0.1:8080", "address for clients")
+	fs.StringVar(&f.rpc, "rpc", "127.0.0.1:9080", "address for the other nodes")
+	fs.StringVar(&f.advRPC, "advertise-rpc", "", "address the other nodes dial (default: -rpc)")
+	fs.StringVar(&f.advHTTP, "advertise-http", "", "address told to clients (default: -http)")
+	fs.StringVar(&f.peers, "peers", "", "founding nodes, id=host:port,...; the same list on each (default: this node alone)")
+	fs.StringVar(&f.join, "join", "", "a node of a running cluster to join (its -rpc address)")
+	fs.IntVar(&f.shards, "shards", 64, "number of shards, fixed when the cluster is founded")
+	fs.IntVar(&f.replicas, "replicas", 3, "copies of each shard, fixed when the cluster is founded")
+	fs.IntVar(&f.workers, "workers", 0, "raft worker threads, fixed for a data directory (default: half the cores, at most 4)")
+	fs.IntVar(&f.maxMessages, "max-messages", 20000000, "messages the node keeps (about 700 bytes of memory each) before it refuses more")
+	fs.IntVar(&f.walSegment, "wal-segment", 64<<20, "bytes of a write-ahead log file; shards are snapshotted so that few files pile up")
+	fs.IntVar(&f.loops, "loops", 0, "HTTP event loops (default: half the cores, at most 8)")
+	fs.BoolVar(&f.insecure, "allow-anonymous", false, "serve without tokens on addresses other than loopback")
+	fs.BoolVar(&f.show, "version", false, "print the version")
+	if err := fs.Parse(args); err != nil {
+		return _, err
+	}
+	return f, nil
+}
+
+func run() error {
+	// First, so every thread started later has the signals blocked too.
+	sigs := queue.New[syscall.Signal](2)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+
+	f, ferr := parse(os.Args()[1:])
+	if ferr != nil {
+		return ferr
+	}
+	if f.show {
+		fmt.Println("gqd", version)
+		return nil
+	}
+
+	auth := api.Auth{Token: os.Getenv("GQ_API_TOKEN"), Admin: os.Getenv("GQ_ADMIN_TOKEN")}
+	cluster := os.Getenv("GQ_CLUSTER_TOKEN")
+	if !f.insecure {
+		if auth.Token == "" && !loopback(f.httpAddr) {
+			return errors.New("set GQ_API_TOKEN to serve clients beyond loopback (or pass -allow-anonymous)")
+		}
+		if cluster == "" && !loopback(f.rpc) {
+			return errors.New("set GQ_CLUSTER_TOKEN, the same on every node, to talk to nodes beyond loopback (or pass -allow-anonymous)")
+		}
+	}
+	opt := broker.Options{ID: f.id, Dir: f.dir, Bind: f.rpc, Advertise: f.advRPC, HTTP: f.advHTTP, Token: cluster, Join: f.join, Shards: f.shards, Replicas: f.replicas, Workers: f.workers, MaxMessages: f.maxMessages, LogBytes: int64(f.walSegment)}
+	if opt.Advertise == "" {
+		opt.Advertise = f.rpc
+	}
+	if opt.HTTP == "" {
+		opt.HTTP = f.httpAddr
+	}
+	if f.peers != "" {
+		for _, p := range strings.Split(f.peers, ",") {
+			name, addr, ok := strings.Cut(strings.TrimSpace(p), "=")
+			if !ok || name == "" || addr == "" {
+				return fmt.Errorf("-peers: %q is not id=host:port", p)
+			}
+			opt.Peers = append(opt.Peers, meta.Node{ID: name, RPC: addr})
+		}
+	} else if f.join == "" {
+		opt.Peers = append(opt.Peers, meta.Node{ID: f.id, RPC: opt.Advertise})
+	}
+	node, err := broker.Start(&opt)
+	if err != nil {
+		return err
+	}
+	n := f.loops
+	if n <= 0 {
+		n = max(1, min(8, thread.NumCPU()/2))
+	}
+	stops := sync.NewMutex[Vec[http.Stopper]](Vec[http.Stopper]{})
+	halt := stops
+	view := node.View()
+	down := thread.Spawn(Box(move func() {
+		if sig := sigs.Recv(); sig != nil {
+			fmt.Println("stopping:", sig.String())
+		}
+		// Leadership goes first, while this node still answers and forwards.
+		view.HandOff()
+		halt.With(func(v *Vec[http.Stopper]) {
+			for i := 0; i < len(*v); i++ {
+				(*v)[i].Stop()
+			}
+		})
+		// A second signal, or connections that never finish: leave anyway.
+		_, _ = sigs.RecvTimeout(10 * time.Second)
+		os.Exit(0)
+	}))
+	down.Detach()
+	pushKey := os.Getenv("GQ_PUSH_KEY")
+	back := node.View()
+	chores := thread.Spawn(Box(move func() {
+		rt, rerr := exec.New()
+		if rerr != nil {
+			fmt.Println("background loop:", rerr.Error())
+			return
+		}
+		_ = rt.Block(async func() { await back.Background(rt, pushKey) })
+	}))
+	chores.Detach()
+	fmt.Println("gqd", version, "node", f.id, "http", f.httpAddr, "rpc", f.rpc)
+	serr := http.ServePerCore(f.httpAddr, n, func(rt exec.Rt, i int) http.Server {
+		s := http.Server{Handler: http.HandlerOf[api.API](api.New(node.Gateway(rt), &auth)), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 5 * time.Minute,
+			MaxBodyBytes: api.MaxBody}
+		stop := s.Stopper()
+		stops.With(func(v *Vec[http.Stopper]) { *v = append(*v, stop) })
+		return move s
+	})
+	node.Shutdown()
+	if serr != nil && !errors.Is(serr, http.ErrServerClosed) {
+		return serr
+	}
+	return nil
+}

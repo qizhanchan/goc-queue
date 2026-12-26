@@ -1,0 +1,417 @@
+// Command gqbench measures a running goc-queue over HTTP.
+//
+//	gqbench -mode throughput   publish as fast as it goes, then consume
+//	gqbench -mode fair         latency of many small tenants, first alone,
+//	                           then beside one that floods the queue
+//	gqbench -mode tenants      one message for each of many tenants
+//
+// The token comes from GQ_ADMIN_TOKEN.
+package main
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"thread"
+	"time"
+
+	"exec"
+	"future"
+)
+
+type flags struct {
+	url     string
+	mode    string
+	conns   int
+	batch   int
+	size    int
+	seconds int
+	tenants int
+	rate    int
+	count   int
+}
+
+func parse(args []const string) (flags, error) {
+	var f flags
+	fs := flag.NewFlagSet("gqbench", flag.ExitOnError)
+	fs.StringVar(&f.url, "url", "http://127.0.0.1:8080", "a node, or several separated by commas")
+	fs.StringVar(&f.mode, "mode", "throughput", "throughput, fair or tenants")
+	fs.IntVar(&f.conns, "conns", 32, "connections publishing and as many consuming")
+	fs.IntVar(&f.batch, "batch", 100, "messages per request")
+	fs.IntVar(&f.size, "size", 1024, "bytes per message")
+	fs.IntVar(&f.seconds, "seconds", 10, "length of each phase")
+	fs.IntVar(&f.tenants, "tenants", 100000, "number of small tenants")
+	fs.IntVar(&f.rate, "rate", 2000, "fair: messages per second of the small tenants together")
+	fs.IntVar(&f.count, "count", 1000000, "tenants: how many")
+	if err := fs.Parse(args); err != nil {
+		return _, err
+	}
+	return f, nil
+}
+
+type tally struct {
+	n    int
+	errs int
+	lat  Vec[int64] // µs
+	big  int
+	last string
+}
+
+type pubMsg struct {
+	Tenant string `json:"tenant"`
+	Data   string `json:"data"`
+}
+
+type pubBody struct {
+	Messages Vec[pubMsg] `json:"messages"`
+}
+
+type pulled struct {
+	AckID       string `json:"ackId"`
+	Tenant      string `json:"tenant"`
+	PublishedMs int64  `json:"publishedMs"`
+}
+
+type pullBody struct {
+	Messages Vec[pulled] `json:"messages"`
+}
+
+type ackBody struct {
+	AckIDs Vec[string] `json:"ackIds"`
+}
+
+async func call(c *http.Client, method, url, body string) (string, error) {
+	r := strings.NewReader(body)
+	req, err := http.NewRequest(method, url, &r)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if t := os.Getenv("GQ_ADMIN_TOKEN"); t != "" {
+		req.Header.Set("Authorization", "Bearer "+t)
+	}
+	resp, derr := await c.Do(&req)
+	if derr != nil {
+		return "", derr
+	}
+	var b Vec[byte]
+	if resp.Body != nil {
+		data, rerr := io.ReadAll(&resp.Body)
+		if rerr != nil {
+			return "", rerr
+		}
+		b = move data
+	}
+	if resp.StatusCode != 200 {
+		return "", errors.New(fmt.Sprintf("status %d: %s", resp.StatusCode, string(b[:min(len(b), 200)])))
+	}
+	return string(move b), nil
+}
+
+// fan runs n tasks, made by mk, spread over a few threads.
+func fan(n int, mk func(rt exec.Rt, i int) future.Task[struct{}] & Shareable) {
+	threads := min(n, max(1, min(4, thread.NumCPU()/3)))
+	err := exec.PerCore(threads, func(rt exec.Rt, t int) {
+		for i := t; i < n; i += threads {
+			rt.Spawn(mk(rt, i))
+		}
+	})
+	if err != nil {
+		fmt.Println("bench:", err.Error())
+	}
+}
+
+func admin(urls []const string, path, body string) {
+	rt, err := exec.New()
+	if err != nil {
+		panic(err.Error())
+	}
+	u := urls[0] + path
+	_ = rt.Block(async func() {
+		c := http.NewClient(rt)
+		if _, cerr := await call(&c, "PUT", u, body); cerr != nil {
+			fmt.Println(path, cerr.Error())
+			os.Exit(1)
+		}
+	})
+	rt.Close()
+}
+
+func note(t *const sync.Mutex[tally], n int, err error) {
+	t.With(func(x *tally) {
+		x.n += n
+		if err != nil {
+			x.errs++
+			x.last = err.Error()
+		}
+	})
+}
+
+func batchOf(tenant func(k int) string, n int, data string) string {
+	var b pubBody
+	for k := 0; k < n; k++ {
+		b.Messages = append(b.Messages, pubMsg{Tenant: tenant(k), Data: data})
+	}
+	j, err := json.Marshal(&b)
+	if err != nil {
+		panic(err.Error())
+	}
+	return string(move j)
+}
+
+func payload(size int) string { return base64.StdEncoding.EncodeToString([]const byte(strings.Repeat("x", size))) }
+
+func pct(v []int64, p float64) int64 {
+	if len(v) == 0 {
+		return 0
+	}
+	return v[min(len(v)-1, int(float64(len(v))*p))]
+}
+
+// consume pulls and acks until stop. Each consumer holds what it pulled
+// for hold before it acks, as one doing work would.
+async func consume(rt exec.Rt, base, sub string, max int, hold time.Duration, stop sync.Mutex[bool], out sync.Mutex[tally]) {
+	c := http.NewClient(rt)
+	q := fmt.Sprintf("{\"max\":%d,\"waitMs\":200}", max)
+	for !stop.Get() {
+		text, err := await call(&c, "POST", base+"/v1/subscriptions/"+sub+"/pull", q)
+		if err != nil {
+			note(&out, 0, err)
+			await rt.Sleep(10 * time.Millisecond)
+			continue
+		}
+		now := time.Now().UnixMilli()
+		var p pullBody
+		if jerr := json.Unmarshal([]const byte(text), &p); jerr != nil {
+			note(&out, 0, jerr)
+			continue
+		}
+		if len(p.Messages) == 0 {
+			continue
+		}
+		var a ackBody
+		for i := 0; i < len(p.Messages); i++ {
+			a.AckIDs = append(a.AckIDs, p.Messages[i].AckID)
+		}
+		out.With(func(x *tally) {
+			for i := 0; i < len(p.Messages); i++ {
+				if p.Messages[i].Tenant == "big" {
+					x.big++
+				} else {
+					x.n++
+					x.lat.push(now - p.Messages[i].PublishedMs)
+				}
+			}
+		})
+		if hold > 0 {
+			await rt.Sleep(hold)
+		}
+		j, merr := json.Marshal(&a)
+		if merr != nil {
+			continue
+		}
+		_, aerr := await call(&c, "POST", base+"/v1/subscriptions/"+sub+"/ack", string(move j))
+		if aerr != nil {
+			note(&out, 0, aerr)
+		}
+	}
+}
+
+func fresh() (sync.Mutex[tally], sync.Mutex[bool]) { return sync.NewMutex[tally](tally{}), sync.NewMutex[bool](false) }
+
+func after(d time.Duration, stop sync.Mutex[bool]) {
+	h := thread.Spawn(Box(move func() {
+		time.Sleep(d)
+		stop.With(func(b *bool) { *b = true })
+	}))
+	h.Detach()
+}
+
+// flat publishes the same batch over and over.
+async func flat(rt exec.Rt, url, body string, batch int, stop sync.Mutex[bool], out sync.Mutex[tally]) {
+	c := http.NewClient(rt)
+	for !stop.Get() {
+		s := time.Now()
+		_, err := await call(&c, "POST", url, body)
+		us := time.Since(s).Microseconds()
+		if err != nil {
+			note(&out, 0, err)
+			continue
+		}
+		out.With(func(x *tally) {
+			x.n += batch
+			x.lat.push(us)
+		})
+	}
+}
+
+// times publishes a batch n times.
+async func times(rt exec.Rt, url, body string, n, batch int, out sync.Mutex[tally]) {
+	c := http.NewClient(rt)
+	for k := 0; k < n; k++ {
+		_, err := await call(&c, "POST", url, body)
+		note(&out, batch, err)
+	}
+}
+
+// paced publishes each messages of small tenants every 20 ms, and big, when
+// not empty, besides.
+async func paced(rt exec.Rt, i int, url string, each, many int, data, big string, stop sync.Mutex[bool], out sync.Mutex[tally]) {
+	c := http.NewClient(rt)
+	t0 := time.Now()
+	for n := 1; !stop.Get(); n++ {
+		body := batchOf(func(k int) string { return fmt.Sprintf("shop-%d", (i*1000003+n*7919+k*104729)%many) }, each, data)
+		_, err := await call(&c, "POST", url, body)
+		note(&out, each, err)
+		if big != "" {
+			_, berr := await call(&c, "POST", url, big)
+			note(&out, 0, berr)
+		}
+		if d := time.Until(t0.Add(time.Duration(n*20) * time.Millisecond)); d > 0 {
+			await rt.Sleep(d)
+		}
+	}
+}
+
+// ones publishes one message for each tenant from i*1000 on, a thousand at a
+// time, leaving the batches between to its siblings.
+async func ones(rt exec.Rt, i int, url string, conns, count int, data string, out sync.Mutex[tally]) {
+	c := http.NewClient(rt)
+	for at := i * 1000; at < count; at += conns * 1000 {
+		n := min(1000, count-at)
+		body := batchOf(func(k int) string { return fmt.Sprintf("shop-%d", at+k) }, n, data)
+		_, err := await call(&c, "POST", url, body)
+		note(&out, n, err)
+	}
+}
+
+func throughput(f *const flags, urls []const string, name string) {
+	out, stop := fresh()
+	data := payload(f.size)
+	after(time.Duration(f.seconds)*time.Second, stop)
+	t0 := time.Now()
+	batch, many := f.batch, f.tenants
+	fan(f.conns, func(rt exec.Rt, i int) future.Task[struct{}] {
+		body := batchOf(func(k int) string { return fmt.Sprintf("shop-%d", (i*7919+k*104729)%many) }, batch, data)
+		return future.New(flat(rt, urls[i%len(urls)]+"/v1/topics/"+name+"/publish", body, batch, stop, out))
+	})
+	sent := show("publish", &out, time.Since(t0), "µs per request")
+	got, halt := fresh()
+	watch := got
+	h := thread.Spawn(Box(move func() {
+		for k := 0; k < 1200; k++ {
+			time.Sleep(50 * time.Millisecond)
+			n := 0
+			watch.With(func(x *tally) { n = x.n })
+			if n >= sent {
+				break
+			}
+		}
+		halt.With(func(b *bool) { *b = true })
+	}))
+	t1 := time.Now()
+	fan(f.conns, func(rt exec.Rt, i int) future.Task[struct{}] { return future.New(consume(rt, urls[i%len(urls)], name, batch, 0, halt, got)) })
+	h.Join()
+	_ = show("consume", &got, time.Since(t1), "ms since publishing")
+}
+
+func show(what string, t *const sync.Mutex[tally], d time.Duration, unit string) int {
+	n := 0
+	t.With(func(x *tally) {
+		slices.Sort(x.lat[:])
+		n = x.n
+		fmt.Printf("%-10s %9d messages %9.0f /s   p50 %d  p99 %d  max %d %s", what, x.n, float64(x.n)/d.Seconds(), pct(x.lat[:], 0.5), pct(x.lat[:], 0.99), pct(x.lat[:], 1), unit)
+		if x.big > 0 {
+			fmt.Printf("   (big tenant: %d)", x.big)
+		}
+		if x.errs > 0 {
+			fmt.Printf("   %d errors, last: %s", x.errs, x.last)
+		}
+		fmt.Println()
+	})
+	return n
+}
+
+// fair publishes rate messages a second of small tenants, with consumers
+// that can do about four times that, and measures how long they wait; with flood
+// a big tenant publishes four times as much on top, over a standing backlog.
+func fair(f *const flags, urls []const string, name string, flood bool) {
+	out, stop := fresh()
+	pub, _ := fresh()
+	data := payload(f.size)
+	if flood {
+		body := batchOf(func(k int) string { return "big" }, 1000, data)
+		fan(8, func(rt exec.Rt, i int) future.Task[struct{}] { return future.New(times(rt, urls[i%len(urls)]+"/v1/topics/"+name+"/publish", body, 25, 1000, pub)) })
+	}
+	const hold = 20 // ms a consumer works on what it pulled
+	perConsumer := 10
+	consumers := max(1, f.rate*4*hold/1000/perConsumer)
+	after(time.Duration(f.seconds)*time.Second, stop)
+	t0 := time.Now()
+	each, many := max(1, f.rate/10/50), f.tenants // ten publishers, every 20 ms
+	big := ""
+	if flood {
+		big = batchOf(func(k int) string { return "big" }, each*4, data)
+	}
+	fan(consumers+10, func(rt exec.Rt, i int) future.Task[struct{}] {
+		u := urls[i%len(urls)]
+		if i < consumers {
+			return future.New(consume(rt, u, name, perConsumer, hold*time.Millisecond, stop, out))
+		}
+		return future.New(paced(rt, i, u+"/v1/topics/"+name+"/publish", each, many, data, big, stop, pub))
+	})
+	label := "alone"
+	if flood {
+		label = "flooded"
+	}
+	_ = show(label, &out, time.Since(t0), "ms from publishing to delivery")
+	pub.With(func(x *tally) {
+		if x.errs > 0 {
+			fmt.Println("  publishing:", x.errs, "errors, last:", x.last)
+		}
+	})
+}
+
+func tenants(f *const flags, urls []const string, name string) {
+	out, _ := fresh()
+	data := payload(f.size)
+	t0 := time.Now()
+	conns, count := f.conns, f.count
+	fan(conns, func(rt exec.Rt, i int) future.Task[struct{}] { return future.New(ones(rt, i, urls[i%len(urls)]+"/v1/topics/"+name+"/publish", conns, count, data, out)) })
+	_ = show("tenants", &out, time.Since(t0), "")
+}
+
+func main() {
+	f, err := parse(os.Args()[1:])
+	if err != nil {
+		os.Exit(2)
+	}
+	urls := strings.Split(f.url, ",")
+	name := fmt.Sprintf("bench-%d", time.Now().Unix())
+	setup := func(n string) {
+		admin(urls[:], "/v1/topics/"+n, "{}")
+		admin(urls[:], "/v1/subscriptions/"+n, "{\"topic\":\""+n+"\",\"ackDeadlineMs\":60000}")
+	}
+	setup(name)
+	switch f.mode {
+	case "throughput":
+		throughput(&f, urls[:], name)
+	case "fair":
+		fair(&f, urls[:], name, false)
+		setup(name + "-flood")
+		fair(&f, urls[:], name+"-flood", true)
+	case "tenants":
+		tenants(&f, urls[:], name)
+	default:
+		fmt.Println("unknown mode", f.mode)
+		os.Exit(2)
+	}
+}

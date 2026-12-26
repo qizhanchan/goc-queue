@@ -1,0 +1,79 @@
+package wal
+
+import (
+	"os"
+	"testing"
+
+	"github.com/qizhanchan/goc-leap/open-pkg/raft"
+)
+
+func ent(i, term uint64, s string) raft.Log {
+	return raft.Log{Index: i, Term: term, Data: Vec[byte](s)}
+}
+
+func TestReopen(t *testing.T) {
+	dir := t.TempDir()
+	{
+		w, gs, err := Open(dir, 0)
+		if err != nil || len(gs) != 0 {
+			t.Fatalf("open: %v", err)
+		}
+		w.Append(1, Vec[raft.Log]{ent(1, 1, "a"), ent(2, 1, "b"), ent(3, 1, "c")}[:])
+		w.Append(2, Vec[raft.Log]{ent(1, 1, "x")}[:])
+		hs := raft.HardState{Term: 3, Vote: "n2"}
+		w.Hard(1, &hs)
+		w.Append(1, Vec[raft.Log]{ent(3, 2, "C")}[:])
+		if err := w.Flush(); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+	}
+	// A torn tail is cut off.
+	{
+		f, err := os.OpenFile(segPath(dir, 1), os.O_WRONLY|os.O_APPEND, 0)
+		if err != nil {
+			t.Fatalf("%v", err)
+		}
+		_, _ = f.Write([]const byte{9, 0, 0, 0, 1, 2})
+	}
+	w, gs, err := Open(dir, 0)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	g := gs.Take(1) ?? panic("group 1")
+	if len(g.Entries) != 3 || g.Entries[2].Term != 2 || string(g.Entries[2].Data[:]) != "C" || g.Hard.Term != 3 || g.Hard.Vote != "n2" {
+		t.Fatalf("group 1: %d entries", len(g.Entries))
+	}
+	w.Append(1, Vec[raft.Log]{ent(4, 2, "d")}[:])
+	if err := w.Flush(); err != nil {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestRotateRelease(t *testing.T) {
+	dir := t.TempDir()
+	w, _, err := Open(dir, 200)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	hs := raft.HardState{Term: 7, Vote: "n1"}
+	w.Hard(5, &hs)
+	for i := uint64(1); i <= 50; i++ {
+		w.Append(5, Vec[raft.Log]{ent(i, 7, "0123456789012345678901234567890123456789")}[:])
+		if err := w.Flush(); err != nil {
+			t.Fatalf("%v", err)
+		}
+	}
+	if w.Segments() < 5 {
+		t.Fatalf("segments %d", w.Segments())
+	}
+	snap := map[uint64]uint64{5: 40}
+	w.Release(&snap)
+	_, gs, rerr := Open(dir, 200)
+	if rerr != nil {
+		t.Fatalf("%v", rerr)
+	}
+	g := gs.Take(5) ?? panic("group")
+	if g.Entries[0].Index > 41 || g.Entries[0].Index < 30 || g.Entries[len(g.Entries)-1].Index != 50 || g.Hard.Term != 7 {
+		t.Fatalf("after release: %d..%d", g.Entries[0].Index, g.Entries[len(g.Entries)-1].Index)
+	}
+}

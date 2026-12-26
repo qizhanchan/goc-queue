@@ -1,0 +1,238 @@
+package sched
+
+import (
+	"fmt"
+	"testing"
+
+	"github.com/qizhanchan/goc-queue/internal/model"
+)
+
+func normal(name string) model.Policy { return model.DefaultPolicy() }
+
+func weighted(name string) model.Policy {
+	p := model.DefaultPolicy()
+	if name == "vip" {
+		p.Weight = 300
+	}
+	return p
+}
+
+func always(seq uint64) bool { return true }
+
+func sub() model.Sub {
+	return model.Sub{ID: 1, MinBackoffMs: 100, MaxBackoffMs: 1000}
+}
+
+func TestSmallShopGoesFirst(t *testing.T) {
+	s := New(sub(), 0)
+	for i := uint64(1); i <= 10000; i++ {
+		s.Add(0, i, "big", "", 1, 0, 100, 0, normal)
+	}
+	for i := 0; i < 50; i++ {
+		_ = s.Next(0, 1000, 0, always)
+	}
+	s.Add(1, 20001, "small", "", 1, 0, 100, 0, normal)
+	p := s.Next(1, 1000, 0, always) ?? panic("nothing")
+	if p.Seq != 20001 {
+		t.Fatalf("the small shop waited behind %d", p.Seq)
+	}
+}
+
+func TestWeights(t *testing.T) {
+	s := New(sub(), 0)
+	seq := uint64(0)
+	owner := map[uint64]string{}
+	for i := 0; i < 3000; i++ {
+		for _, n := range []const string{"a", "b", "vip"} {
+			seq++
+			owner[seq] = n
+			s.Add(0, seq, n, "", 1, 0, 500, 0, weighted)
+		}
+	}
+	got := map[string]int{}
+	for i := 0; i < 3000; i++ {
+		p := s.Next(0, 1000, 0, always) ?? panic("nothing")
+		got[owner[p.Seq]]++
+		s.Done(p.Seq, 0)
+	}
+	if got["vip"] < 1700 || got["vip"] > 1900 || got["a"] < 550 || got["b"] < 550 {
+		t.Fatalf("a=%d b=%d vip=%d", got["a"], got["b"], got["vip"])
+	}
+}
+
+// Without acks, a backlogged tenant may not take the consumers while
+// others wait: what is in flight evens out.
+func TestOccupancy(t *testing.T) {
+	s := New(sub(), 0)
+	owner := map[uint64]string{}
+	for i := uint64(1); i <= 1000; i++ {
+		owner[i] = "slow"
+		s.Add(0, i, "slow", "", 1, 0, 100, 0, normal)
+	}
+	for i := 0; i < 100; i++ {
+		_ = s.Next(0, 1000, 0, always) ?? panic("alone, a tenant is not limited")
+	}
+	for i := uint64(2001); i <= 2100; i++ {
+		owner[i] = "quick"
+		s.Add(0, i, "quick", "", 1, 0, 100, 0, normal)
+	}
+	quick := 0
+	for i := 0; i < 60; i++ {
+		p := s.Next(0, 1000, 0, always) ?? panic("nothing")
+		if owner[p.Seq] == "quick" {
+			quick++
+		}
+	}
+	if quick < 45 {
+		t.Fatalf("quick got %d of 60", quick)
+	}
+}
+
+func TestOrderingKey(t *testing.T) {
+	c := sub()
+	c.Ordered = true
+	s := New(c, 0)
+	s.Add(0, 1, "shop", "o1", 1, 0, 1, 0, normal)
+	s.Add(0, 2, "shop", "o1", 1, 0, 1, 0, normal)
+	s.Add(0, 3, "shop", "o2", 1, 0, 1, 0, normal)
+	a := s.Next(0, 1000, 0, always) ?? panic("a")
+	b := s.Next(0, 1000, 0, always) ?? panic("b")
+	if a.Seq != 1 || b.Seq != 3 || s.Next(0, 1000, 0, always) != nil {
+		t.Fatalf("got %d %d", a.Seq, b.Seq)
+	}
+	// A failed message comes back before its successors, and does not hold
+	// up the other key.
+	_ = s.Fail(1, a.Lease, 0, 50)
+	if s.Next(10, 1000, 0, always) != nil {
+		t.Fatalf("2 overtook 1")
+	}
+	_ = s.Tick(60)
+	r := s.Next(60, 1000, 0, always) ?? panic("r")
+	if r.Seq != 1 || r.Attempt != 2 {
+		t.Fatalf("got %d attempt %d", r.Seq, r.Attempt)
+	}
+	s.Done(1, 60)
+	n := s.Next(60, 1000, 0, always) ?? panic("n")
+	if n.Seq != 2 {
+		t.Fatalf("got %d", n.Seq)
+	}
+	s.Done(2, 60)
+	s.Done(3, 60)
+	if s.TenantCount() != 0 || len(s.byKey) != 0 || s.activeW != 0 {
+		t.Fatalf("idle state stays: %d tenants, %d keys, weight %d", s.TenantCount(), len(s.byKey), s.activeW)
+	}
+}
+
+func TestExpireBackoffDead(t *testing.T) {
+	c := sub()
+	c.MaxAttempts = 3
+	s := New(c, 0)
+	s.Add(0, 7, "x", "", 1, 0, 1, 0, normal)
+	now := int64(0)
+	for k := uint32(1); k <= 3; k++ {
+		p := s.Next(now, 500, 0, always) ?? panic("delivery")
+		if p.Attempt != k {
+			t.Fatalf("attempt %d want %d", p.Attempt, k)
+		}
+		now += 500
+		acts := s.Tick(now)
+		if len(acts) != 1 || acts[0].Dead != (k == 3) {
+			t.Fatalf("round %d: %d actions", k, len(acts))
+		}
+		if k < 3 {
+			if s.Next(now, 500, 0, always) != nil {
+				t.Fatalf("no backoff")
+			}
+			now = s.NextTimer()
+			for s.Avail() == 0 {
+				_ = s.Tick(now)
+				now++
+			}
+		}
+	}
+	s.Done(7, now)
+	if s.TenantCount() != 0 || s.Inflight() != 0 {
+		t.Fatalf("dead letter still counted")
+	}
+}
+
+func TestRatePauseCap(t *testing.T) {
+	s := New(sub(), 0)
+	p := model.DefaultPolicy()
+	p.DeliverPerSec = 10
+	for i := uint64(1); i <= 100; i++ {
+		s.Add(0, i, "r", "", 1, 0, 1, 0, func(n string) model.Policy { return p })
+	}
+	n := 0
+	for now := int64(0); now < 2000; now += 10 {
+		_ = s.Tick(now)
+		for s.Next(now, 100000, 0, always) != nil {
+			n++
+		}
+	}
+	if n < 25 || n > 32 {
+		t.Fatalf("10/s for 2 s with a burst of 10 delivered %d", n)
+	}
+	q := model.DefaultPolicy()
+	q.MaxInflight = n + 5
+	s.Policy("r", &q, 2000)
+	more := 0
+	for s.Next(2000, 100000, 0, always) != nil {
+		more++
+	}
+	if more != 5 {
+		t.Fatalf("cap let %d through", more)
+	}
+	s.Done(1, 2000)
+	if s.Next(2000, 1000, 0, always) == nil {
+		t.Fatalf("a settled delivery frees its place")
+	}
+	q.Paused = true
+	s.Policy("r", &q, 2000)
+	s.Done(2, 2000)
+	if s.Next(2000, 1000, 0, always) != nil {
+		t.Fatalf("paused tenant served")
+	}
+}
+
+func TestPriorityDoesNotStarve(t *testing.T) {
+	s := New(sub(), 0)
+	for i := uint64(1); i <= 1000; i++ {
+		s.Add(0, i, "a", "", 0, 0, 1, 0, normal)
+		s.Add(0, 10000+i, "a", "", 2, 0, 1, 0, normal)
+	}
+	low := 0
+	for i := 0; i < 340; i++ {
+		p := s.Next(0, 1000, 0, always) ?? panic("x")
+		if p.Seq > 10000 {
+			low++
+		}
+		s.Done(p.Seq, 0)
+	}
+	if low < 15 || low > 25 {
+		t.Fatalf("low priority got %d of 340", low)
+	}
+}
+
+func TestLateAckIsDropped(t *testing.T) {
+	s := New(sub(), 0)
+	s.Add(0, 1, "a", "", 1, 0, 1, 0, normal)
+	if s.Next(0, 1000, 0, func(q uint64) bool { return false }) != nil || s.TenantCount() != 0 && s.Avail() != 0 {
+		t.Fatalf("delivered an acked message")
+	}
+}
+
+func BenchmarkMillionTenants(b *testing.B) {
+	s := New(sub(), 0)
+	for i := 0; i < 1000000; i++ {
+		s.Add(0, uint64(i+1), fmt.Sprintf("shop-%d", i), "", 1, 0, 200, 0, normal)
+	}
+	seq := uint64(2000000)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		p := s.Next(0, 1000, 0, always) ?? panic("empty")
+		s.Done(p.Seq, 0)
+		seq++
+		s.Add(0, seq, "again", "", 1, 0, 200, 0, normal)
+	}
+}

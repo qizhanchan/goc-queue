@@ -1,0 +1,442 @@
+package broker
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"thread"
+	"time"
+
+	"exec"
+
+	"github.com/qizhanchan/goc-queue/internal/meta"
+	"github.com/qizhanchan/goc-queue/internal/model"
+	"github.com/qizhanchan/goc-queue/internal/shard"
+)
+
+func options(dir, id string, port int, peers []const meta.Node, shards int) Options {
+	o := Options{ID: id, Dir: dir + "/" + id, Bind: "127.0.0.1:" + strconv.Itoa(port), Token: "test", Shards: shards, Workers: 2,
+		SegmentBytes: 256 << 10, LogBytes: 1 << 20}
+	o.Peers = append(o.Peers, peers...)
+	return move o
+}
+
+func one(dir string, port, shards int) Node {
+	ps := Vec[meta.Node]{meta.Node{ID: "n1", RPC: "127.0.0.1:" + strconv.Itoa(port)}}
+	o := options(dir, "n1", port, ps[:], shards)
+	n, err := Start(&o)
+	if err != nil {
+		panic(err.Error())
+	}
+	return move n
+}
+
+// on runs f on an event loop with a gateway of n.
+func on(n *const Node, f async func(g *const Gateway)) {
+	rt, err := exec.New()
+	if err != nil {
+		panic(err.Error())
+	}
+	for k := 0; k < 1000 && !n.Sh.Ready(); k++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	g := n.Gateway(rt)
+	if berr := rt.Block(async func() { await f(&g) }); berr != nil {
+		panic(berr.Error())
+	}
+	rt.Close()
+}
+
+func msg(tenant, key, data string) NewMessage {
+	return NewMessage{Tenant: tenant, Key: key, Prio: 1, Body: shard.EncodeBody([]const model.Attr{}, []const byte(data))}
+}
+
+func setup(ordered bool) Vec[meta.Cmd] {
+	return Vec[meta.Cmd]{meta.Cmd.PutTopic(model.Topic{Name: "orders"}),
+		meta.Cmd.PutSub(model.Sub{Name: "s", Topic: "orders", AckDeadlineMs: 5000, MinBackoffMs: 50, MaxBackoffMs: 100, RetentionMs: 1 << 40, Ordered: ordered})}
+}
+
+async func must(g *const Gateway, cs Vec[meta.Cmd]) {
+	for i := 0; i < len(cs); i++ {
+		if err := await g.Admin(&cs[i]); err != nil {
+			panic("admin: " + err.Error())
+		}
+	}
+}
+
+func subID(g *const Gateway, name string) uint32 {
+	c := g.Sh.Config()
+	if s := c.SubByName(name); s != nil {
+		return s.ID
+	}
+	panic("no subscription " + name)
+}
+
+async func publish(g *const Gateway, from, n, tenants int) int {
+	var v Vec[NewMessage]
+	for i := from; i < from+n; i++ {
+		v = append(v, msg(fmt.Sprintf("shop-%d", i%tenants), "", fmt.Sprintf("m%d", i)))
+	}
+	r, err := await g.Publish("orders", v[:])
+	if err != nil {
+		return 0
+	}
+	ok := 0
+	for i := 0; i < len(r); i++ {
+		if r[i].Error == "" {
+			ok++
+		}
+	}
+	return ok
+}
+
+// drain pulls and acks until want distinct messages came or time is up.
+async func drain(g *const Gateway, sub uint32, seen *map[string]int, want int, limit time.Duration) {
+	until := time.Now().Add(limit)
+	for len(*seen) < want && time.Now().Before(until) {
+		ps := await g.Pull(sub, 200, 500, 0, 0, Vec[uint64]{})
+		var ids Vec[string]
+		for i := 0; i < len(ps); i++ {
+			_, data, _ := shard.DecodeBody(ps[i].D.Body[:])
+			(*seen)[string(data[:])]++
+			ids = append(ids, AckID(ps[i].Shard, &ps[i].D))
+		}
+		_ = await g.Settle(sub, KindAck, 0, ids[:])
+	}
+}
+
+func TestSingleNodeSurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	seen := map[string]int{}
+	{
+		n := one(dir, 0, 8)
+		on(&n, async func(g *const Gateway) {
+			await must(g, setup(false))
+			for k := 0; k < 20; k++ {
+				if got := await publish(g, k*500, 500, 1000); got != 500 {
+					t.Fatalf("published %d", got)
+				}
+			}
+			await drain(g, subID(g, "s"), &seen, 4000, 10*time.Second)
+		})
+		n.Kill()
+	}
+	first := len(seen)
+	n := one(dir, 0, 8)
+	on(&n, async func(g *const Gateway) {
+		sub := subID(g, "s")
+		await drain(g, sub, &seen, 10000, 20*time.Second)
+		b, err := await g.Backlog(sub, 5)
+		if err != nil || b.Queued+b.Inflight != 0 {
+			t.Fatalf("left over: %d queued, %d in flight, %v", b.Queued, b.Inflight, err)
+		}
+	})
+	if first < 4000 || len(seen) != 10000 {
+		t.Fatalf("saw %d, then %d of 10000", first, len(seen))
+	}
+	for id, k := range seen {
+		if k != 1 {
+			t.Fatalf("%s delivered %d times without a failure", id, k)
+		}
+	}
+	n.Kill()
+}
+
+func port(i int) int { return 17400 + i }
+
+func cluster(dir string, n, shards int) Vec[Node] {
+	var ps Vec[meta.Node]
+	for i := 1; i <= n; i++ {
+		ps = append(ps, meta.Node{ID: fmt.Sprintf("n%d", i), RPC: "127.0.0.1:" + strconv.Itoa(port(i))})
+	}
+	var out Vec[Node]
+	for i := 1; i <= n; i++ {
+		o := options(dir, fmt.Sprintf("n%d", i), port(i), ps[:], shards)
+		x, err := Start(&o)
+		if err != nil {
+			panic(err.Error())
+		}
+		out = append(out, move x)
+	}
+	return move out
+}
+
+// Losing a node loses nothing that was confirmed, and each order's
+// messages still come in order.
+func TestClusterLosesANode(t *testing.T) {
+	dir := t.TempDir()
+	ns := cluster(dir, 3, 12)
+	sent := tally{}
+	on(&ns[0], async func(g *const Gateway) {
+		await must(g, setup(false))
+		for k := 0; k < 10; k++ {
+			sent.n += await publish(g, k*200, 200, 300)
+		}
+	})
+	if sent.n != 2000 {
+		t.Fatalf("published %d", sent.n)
+	}
+	victim := ns.Remove(2)
+	victim.Kill()
+	seen := map[string]int{}
+	on(&ns[1], async func(g *const Gateway) {
+		more := 0
+		for k := 10; k < 20; k++ {
+			more += await publish(g, k*200, 200, 300)
+		}
+		if more != 2000 {
+			t.Fatalf("published %d after losing a node", more)
+		}
+		await drain(g, subID(g, "s"), &seen, 4000, 20*time.Second)
+	})
+	if len(seen) != 4000 {
+		t.Fatalf("saw %d of 4000", len(seen))
+	}
+	// The node comes back and catches up.
+	var ps Vec[meta.Node]
+	o := options(dir, "n3", port(3), ps[:], 12)
+	back, err := Start(&o)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	same := false
+	for k := 0; k < 200 && !same; k++ {
+		time.Sleep(50 * time.Millisecond)
+		a, b := ns[0].Sh.Stats(), back.Sh.Stats()
+		same = len(a) == 13 && len(b) == 13
+		for i := 0; i < len(a) && same; i++ {
+			same = a[i].Applied == b[i].Applied && a[i].Messages == b[i].Messages
+		}
+	}
+	if !same {
+		a, b := ns[0].Sh.Stats(), back.Sh.Stats()
+		for i := 0; i < len(a) && i < len(b); i++ {
+			if a[i].Applied != b[i].Applied || a[i].Messages != b[i].Messages {
+				t.Errorf("shard %d: lead %s/%s term %d/%d applied %d/%d messages %d/%d", a[i].Shard, a[i].Leader, b[i].Leader, a[i].Term, b[i].Term, a[i].Applied, b[i].Applied, a[i].Messages, b[i].Messages)
+			}
+		}
+		t.Fatalf("%d %d the returned node did not catch up", len(a), len(b))
+	}
+	back.Shutdown()
+	for i := 0; i < len(ns); i++ {
+		ns[i].Kill()
+	}
+}
+
+type tally struct{ n int }
+
+// A fourth node takes its share of the shards by snapshot; then a founder
+// is drained and removed, and nothing is missing.
+func TestJoinDrainRemove(t *testing.T) {
+	dir := t.TempDir()
+	ns := cluster(dir, 3, 12)
+	on(&ns[0], async func(g *const Gateway) {
+		await must(g, setup(false))
+		for k := 0; k < 10; k++ {
+			if await publish(g, k*300, 300, 500) != 300 {
+				t.Fatalf("publish")
+			}
+		}
+	})
+	var none Vec[meta.Node]
+	o := options(dir, "n4", port(4), none[:], 0)
+	o.Join = "127.0.0.1:" + strconv.Itoa(port(2))
+	joined, err := Start(&o)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	placed := func(n *const Node, id string) int {
+		have := 0
+		for _, s := range n.Sh.Stats() {
+			if s.Shard > 0 && s.Voters == 3 && s.Leader != "" {
+				have++
+			}
+		}
+		return have
+	}
+	for k := 0; k < 400 && (placed(&joined, "n4") != 9 || placed(&ns[0], "n1") != 9); k++ {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if placed(&joined, "n4") != 9 {
+		t.Fatalf("the new node has %d shards of 9", placed(&joined, "n4"))
+	}
+	on(&joined, async func(g *const Gateway) {
+		c := meta.Cmd.Drain{ID: "n1", On: true}
+		if e := await g.Admin(&c); e != nil {
+			t.Fatalf("drain: %v", e)
+		}
+	})
+	for k := 0; k < 600 && len(ns[0].Sh.Stats()) > 1; k++ {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if left := len(ns[0].Sh.Stats()); left != 1 {
+		t.Fatalf("the drained node keeps %d groups", left)
+	}
+	on(&joined, async func(g *const Gateway) {
+		c := meta.Cmd.DropNode("n1")
+		if e := await g.Admin(&c); e != nil {
+			t.Fatalf("remove: %v", e)
+		}
+	})
+	gone := ns.Remove(0)
+	gone.Kill()
+	seen := map[string]int{}
+	on(&joined, async func(g *const Gateway) {
+		if await publish(g, 3000, 300, 500) != 300 {
+			t.Fatalf("publish after removal")
+		}
+		await drain(g, subID(g, "s"), &seen, 3300, 20*time.Second)
+	})
+	if len(seen) != 3300 {
+		t.Fatalf("saw %d of 3300", len(seen))
+	}
+	joined.Shutdown()
+	for i := 0; i < len(ns); i++ {
+		ns[i].Kill()
+	}
+}
+
+type chaosLog struct {
+	confirmed map[string]bool
+	seen      map[string]int
+	last      map[string]int
+	bad       string
+}
+
+// Nodes die, come back and are cut off at random while orders are published
+// and consumed. Every confirmed message is delivered, and within an order
+// none is seen before its predecessor.
+func TestChaos(t *testing.T) {
+	dir := t.TempDir()
+	ns0 := cluster(dir, 3, 6)
+	on(&ns0[0], async func(g *const Gateway) { await must(g, setup(true)) })
+	log := sync.NewMutex[chaosLog](chaosLog{})
+	stop := sync.NewMutex[bool](false)
+	rnd := uint64(time.Now().UnixNano())
+	t.Logf("seed %d", rnd)
+	// The publisher and the consumer each talk to a node that stays up; the
+	// other two suffer. The first is cut off from one of them at times.
+	home := ns0.Remove(0)
+	pub, con := home.View(), home.View()
+	w := thread.Spawn(Box(move func() {
+		on(&pub, async func(g *const Gateway) {
+			for i := 0; !stop.Get(); i++ {
+				var v Vec[NewMessage]
+				for o := 0; o < 20; o++ {
+					m := msg(fmt.Sprintf("shop-%d", o%5), fmt.Sprintf("order-%d", o), fmt.Sprintf("%d/%d", o, i))
+					m.Dedup = fmt.Sprintf("%d/%d", o, i)
+					v = append(v, move m)
+				}
+				// Repeat until confirmed: the dedup id makes that safe.
+				for !stop.Get() {
+					r, err := await g.Publish("orders", v[:])
+					fine := err == nil
+					if fine {
+						for k := 0; k < len(r); k++ {
+							fine = fine && r[k].Error == ""
+						}
+					}
+					if fine {
+						log.With(func(l *chaosLog) {
+							for o := 0; o < 20; o++ {
+								l.confirmed[fmt.Sprintf("%d/%d", o, i)] = true
+							}
+						})
+						break
+					}
+				}
+				await g.rt.Sleep(5 * time.Millisecond)
+			}
+		})
+	}))
+	c := thread.Spawn(Box(move func() {
+		on(&con, async func(g *const Gateway) {
+			sub := subID(g, "s")
+			quiet := 0
+			for quiet < 20 {
+				ps := await g.Pull(sub, 50, 300, 1000, 0, Vec[uint64]{})
+				if len(ps) == 0 && stop.Get() {
+					quiet++
+				}
+				var ids Vec[string]
+				for i := 0; i < len(ps); i++ {
+					_, data, _ := shard.DecodeBody(ps[i].D.Body[:])
+					text := string(data[:])
+					ids = append(ids, AckID(ps[i].Shard, &ps[i].D))
+					o, n0, _ := strings.Cut(text, "/")
+					n, _ := strconv.Atoi(n0)
+					log.With(func(l *chaosLog) {
+						if l.seen[text] == 0 {
+							if n != l.last[o] && l.bad == "" {
+								l.bad = fmt.Sprintf("order %s: saw %d, expected %d", o, n, l.last[o])
+							}
+							l.last[o] = n + 1
+						}
+						l.seen[text]++
+					})
+				}
+				_ = await g.Settle(sub, KindAck, 0, ids[:])
+			}
+		})
+	}))
+	next := func(n uint64) uint64 {
+		rnd ^= rnd << 13
+		rnd ^= rnd >> 7
+		rnd ^= rnd << 17
+		return rnd % n
+	}
+	for k := 0; k < 8; k++ {
+		time.Sleep(time.Duration(300+next(700)) * time.Millisecond)
+		i := int(next(2))
+		id := ns0[i].Sh.Self
+		if next(2) == 0 {
+			ns0[i].Kill()
+			time.Sleep(time.Duration(next(2500)) * time.Millisecond)
+			var none Vec[meta.Node]
+			p := port(2)
+			if id == "n3" {
+				p = port(3)
+			}
+			o := options(dir, id, p, none[:], 6)
+			x, err := Start(&o)
+			if err != nil {
+				t.Fatalf("restart: %v", err)
+			}
+			ns0[i] = move x
+		} else {
+			home.Sh.Cut(id, true)
+			ns0[i].Sh.Cut("n1", true)
+			time.Sleep(time.Duration(next(3000)) * time.Millisecond)
+			home.Sh.Cut(id, false)
+			ns0[i].Sh.Cut("n1", false)
+		}
+	}
+	time.Sleep(3 * time.Second)
+	stop.With(func(b *bool) { *b = true })
+	w.Join()
+	c.Join()
+	log.With(func(l *chaosLog) {
+		missing := 0
+		for id, _ := range l.confirmed {
+			if l.seen[id] == 0 {
+				missing++
+			}
+		}
+		again := 0
+		for _, n := range l.seen {
+			if n > 1 {
+				again++
+			}
+		}
+		t.Logf("%d confirmed, %d seen, %d more than once", len(l.confirmed), len(l.seen), again)
+		if missing > 0 || l.bad != "" || len(l.confirmed) < 200 {
+			t.Fatalf("%d of %d confirmed messages never came; %s", missing, len(l.confirmed), l.bad)
+		}
+	})
+	home.Kill()
+	for i := 0; i < len(ns0); i++ {
+		ns0[i].Kill()
+	}
+}

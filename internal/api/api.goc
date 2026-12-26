@@ -1,0 +1,907 @@
+// Package api is the HTTP/JSON front end. See docs/api.md.
+package api
+
+import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/qizhanchan/goc-queue/internal/broker"
+	"github.com/qizhanchan/goc-queue/internal/meta"
+	"github.com/qizhanchan/goc-queue/internal/model"
+	"github.com/qizhanchan/goc-queue/internal/shard"
+)
+
+const (
+	MaxBody       = int64(32 << 20)
+	maxWaitMs     = int64(60_000)
+	defaultTenant = "default"
+)
+
+// Auth holds the tokens clients present as "Authorization: Bearer".
+type Auth struct {
+	Token string // publish, consume and read
+	Admin string // configuration and cluster; "" = the same as Token
+}
+
+// API serves one event loop.
+type API struct {
+	g     broker.Gateway
+	token [32]byte
+	admin [32]byte
+	open  bool
+}
+
+func New(move g broker.Gateway, a *const Auth) API {
+	adm := a.Admin
+	if adm == "" {
+		adm = a.Token
+	}
+	return API{g: move g, token: sha256.Sum256([]const byte(a.Token)), admin: sha256.Sum256([]const byte(adm)), open: a.Token == "" && a.Admin == ""}
+}
+
+type failure struct {
+	Error string `json:"error"`
+}
+
+func statusOf(msg string) int {
+	switch {
+	case strings.HasPrefix(msg, "not found:"):
+		return 404
+	case strings.HasPrefix(msg, "conflict:"):
+		return 409
+	case strings.HasPrefix(msg, "invalid:"):
+		return 400
+	case strings.HasPrefix(msg, "limit:"):
+		return 429
+	case strings.HasPrefix(msg, "unavailable:"):
+		return 503
+	}
+	return 500
+}
+
+func fail(w *http.ResponseWriter, msg string) {
+	code := statusOf(msg)
+	if code == 503 {
+		w.Header().Set("Retry-After", "1")
+	}
+	f := failure{Error: msg}
+	reply(w, code, &f)
+}
+
+func reply[T any](w *http.ResponseWriter, code int, v *const T) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		w.WriteHeader(500)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(b[:])
+}
+
+func readBody(r *http.Request) (Vec[byte], error) {
+	var out Vec[byte]
+	if r.Body == nil {
+		return move out, nil
+	}
+	chunk := make(Vec[byte], 64<<10)
+	for {
+		n, err := r.Body.Read(chunk[:])
+		out = append(out, chunk[:n]...)
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			return _, fmt.Errorf("invalid: body: %s", err.Error())
+		}
+		if n == 0 {
+			break
+		}
+	}
+	return move out, nil
+}
+
+// decode reads the body as JSON over what v holds; an empty one leaves it.
+func decode[T any](r *http.Request, v *T) error {
+	b, err := readBody(r)
+	if err != nil {
+		return err
+	}
+	if len(b) == 0 {
+		return nil
+	}
+	if jerr := json.Unmarshal(b[:], v); jerr != nil {
+		return fmt.Errorf("invalid: body: %s", jerr.Error())
+	}
+	return nil
+}
+
+func same(got string, want *const [32]byte) bool {
+	h := sha256.Sum256([]const byte(got))
+	return subtle.ConstantTimeCompare(h[:], (*want)[:]) == 1
+}
+
+func (a *const API) allowed(r *const http.Request, admin bool) bool {
+	if a.open {
+		return true
+	}
+	h := r.Header.Get("Authorization")
+	t, ok := strings.CutPrefix(h, "Bearer ")
+	if !ok || t == "" {
+		return false
+	}
+	return same(t, &a.admin) || (!admin && same(t, &a.token))
+}
+
+async func (a *const API) ServeHTTP(w *http.ResponseWriter, r *http.Request) {
+	path := r.URL.EscapedPath()
+	if path == "/healthz" {
+		_, _ = w.Write([]const byte("ok\n"))
+		return
+	}
+	if path == "/readyz" {
+		if !a.g.Sh.Ready() || a.g.Sh.Stopping() {
+			w.WriteHeader(503)
+		}
+		_, _ = w.Write([]const byte("ready\n"))
+		return
+	}
+	var seg Vec[string]
+	for _, s := range strings.Split(strings.Trim(path, "/"), "/") {
+		u, err := url.PathUnescape(s)
+		if err != nil {
+			fail(w, "invalid: path")
+			return
+		}
+		seg = append(seg, u)
+	}
+	n := len(seg)
+	m := r.Method
+	// Publishing, consuming and reading take the client token; whatever
+	// changes the configuration, or discards messages, the admin one.
+	client := m == "GET" || (n == 4 && slices.Contains([]const string{"publish", "pull", "ack", "nack", "extend"}, seg[3]))
+	if !a.allowed(r, !client) {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		f := failure{Error: "unauthorized"}
+		reply(w, 401, &f)
+		return
+	}
+	if path == "/metrics" {
+		a.metrics(w)
+		return
+	}
+	if n < 2 || seg[0] != "v1" {
+		fail(w, "not found: "+path)
+		return
+	}
+	switch seg[1] {
+	case "topics":
+		await a.topics(w, r, seg[:])
+	case "subscriptions":
+		await a.subscriptions(w, r, seg[:])
+	case "snapshots":
+		await a.snapshots(w, r, seg[:])
+	case "tenants":
+		await a.tenants(w, r, seg[:])
+	case "cluster":
+		await a.cluster(w, r, seg[:])
+	default:
+		fail(w, "not found: "+path)
+	}
+}
+
+func bad(w *http.ResponseWriter, r *const http.Request) {
+	f := failure{Error: "no such operation: " + r.Method + " " + r.URL.Path}
+	reply(w, 405, &f)
+}
+
+type okBody struct {
+	OK bool `json:"ok"`
+}
+
+async func (a *const API) admin1(w *http.ResponseWriter, c meta.Cmd) bool {
+	if err := await a.g.Admin(&c); err != nil {
+		fail(w, err.Error())
+		return false
+	}
+	return true
+}
+
+func done(w *http.ResponseWriter) {
+	b := okBody{OK: true}
+	reply(w, 200, &b)
+}
+
+// ---- topics ----
+
+type topicList struct {
+	Topics Vec[model.Topic] `json:"topics"`
+}
+
+type pubMessage struct {
+	Tenant      string            `json:"tenant"`
+	Data        string            `json:"data"`
+	Text        string            `json:"text"`
+	OrderingKey string            `json:"orderingKey"`
+	Attributes  map[string]string `json:"attributes"`
+	DelayMs     int64             `json:"delayMs"`
+	DeliverAtMs int64             `json:"deliverAtMs"`
+	Priority    string            `json:"priority"`
+	DedupID     string            `json:"dedupId"`
+}
+
+type pubRequest struct {
+	Messages Vec[pubMessage] `json:"messages"`
+}
+
+type pubResult struct {
+	ID        string `json:"id"`
+	Duplicate bool   `json:"duplicate,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+type pubResponse struct {
+	Results Vec[pubResult] `json:"results"`
+}
+
+func attributes(m *const map[string]string) (Vec[model.Attr], error) {
+	var out Vec[model.Attr]
+	if len(*m) > model.MaxAttributes {
+		return _, fmt.Errorf("invalid: more than %d attributes", model.MaxAttributes)
+	}
+	for k, v := range *m {
+		if len(k) == 0 || len(k) > 256 || len(v) > model.MaxKeyBytes {
+			return _, fmt.Errorf("invalid: an attribute's key is 1 to 256 bytes and its value at most %d", model.MaxKeyBytes)
+		}
+		out = append(out, model.Attr{Key: k, Value: v})
+	}
+	slices.SortFunc(out[:], func(a, b model.Attr) int { return strings.Compare(a.Key, b.Key) })
+	return move out, nil
+}
+
+func newMessage(x *const pubMessage) (broker.NewMessage, error) {
+	m := broker.NewMessage{Tenant: x.Tenant, Key: x.OrderingKey, Dedup: x.DedupID, Prio: 1, Due: x.DeliverAtMs}
+	if m.Tenant == "" {
+		m.Tenant = defaultTenant
+	}
+	if len(m.Tenant) > model.MaxKeyBytes || len(m.Key) > model.MaxKeyBytes || len(m.Dedup) > model.MaxKeyBytes {
+		return _, fmt.Errorf("invalid: tenant, orderingKey and dedupId are at most %d bytes", model.MaxKeyBytes)
+	}
+	switch x.Priority {
+	case "high":
+		m.Prio = 0
+	case "", "normal":
+	case "low":
+		m.Prio = 2
+	default:
+		return _, fmt.Errorf("invalid: priority is high, normal or low")
+	}
+	if x.DelayMs < 0 || x.DeliverAtMs < 0 {
+		return _, fmt.Errorf("invalid: a delay cannot be negative")
+	}
+	now := time.Now().UnixMilli()
+	if x.DelayMs > 0 {
+		m.Due = now + min(x.DelayMs, model.MaxRetainMs+1)
+	}
+	if m.Due > now+model.MaxRetainMs {
+		return _, fmt.Errorf("invalid: a delay is at most 31 days")
+	}
+	attrs, aerr := attributes(&x.Attributes)
+	if aerr != nil {
+		return _, aerr
+	}
+	if x.Data != "" {
+		data, err := base64.StdEncoding.DecodeString(x.Data)
+		if err != nil {
+			return _, fmt.Errorf("invalid: data is not base64")
+		}
+		if len(data) > model.MaxMessageBytes {
+			return _, fmt.Errorf("invalid: a message is at most %d bytes", model.MaxMessageBytes)
+		}
+		m.Body = shard.EncodeBody(attrs[:], data[:])
+	} else {
+		if len(x.Text) > model.MaxMessageBytes {
+			return _, fmt.Errorf("invalid: a message is at most %d bytes", model.MaxMessageBytes)
+		}
+		m.Body = shard.EncodeBody(attrs[:], []const byte(x.Text))
+	}
+	return move m, nil
+}
+
+async func (a *const API) topics(w *http.ResponseWriter, r *http.Request, seg []const string) {
+	n := len(seg)
+	m := r.Method
+	if n == 2 && m == "GET" {
+		c := a.g.Sh.Config()
+		l := topicList{Topics: move c.Topics}
+		reply(w, 200, &l)
+		return
+	}
+	if n == 4 && m == "POST" && seg[3] == "publish" {
+		await a.publish(w, r, seg[2])
+		return
+	}
+	if n != 3 {
+		bad(w, r)
+		return
+	}
+	name := seg[2]
+	if !model.ValidName(name) {
+		fail(w, "invalid: a name is 1 to 255 of a-z A-Z 0-9 . _ - and starts with a letter, digit or _")
+		return
+	}
+	cfg := a.g.Sh.Config()
+	var t model.Topic
+	have := false
+	if x := cfg.TopicByName(name); x != nil {
+		t = *x
+		have = true
+	}
+	switch m {
+	case "GET":
+		if !have {
+			fail(w, "not found: topic "+name)
+			return
+		}
+		reply(w, 200, &t)
+	case "PUT":
+		if err := decode(r, &t); err != nil {
+			fail(w, err.Error())
+			return
+		}
+		t.Name = name
+		if t.RetainAckedMs < 0 || t.RetainAckedMs > model.MaxRetainMs {
+			fail(w, "invalid: retainAckedMs is at most 31 days")
+			return
+		}
+		if await a.admin1(w, meta.Cmd.PutTopic(t)) {
+			done(w)
+		}
+	case "DELETE":
+		if await a.admin1(w, meta.Cmd.DropTopic(name)) {
+			done(w)
+		}
+	default:
+		bad(w, r)
+	}
+}
+
+async func (a *const API) publish(w *http.ResponseWriter, r *http.Request, topic string) {
+	var q pubRequest
+	if err := decode(r, &q); err != nil {
+		fail(w, err.Error())
+		return
+	}
+	if len(q.Messages) == 0 || len(q.Messages) > model.MaxPublishBatch {
+		fail(w, fmt.Sprintf("invalid: publish 1 to %d messages at a time", model.MaxPublishBatch))
+		return
+	}
+	var items Vec[broker.NewMessage]
+	for i := 0; i < len(q.Messages); i++ {
+		m, err := newMessage(&q.Messages[i])
+		if err != nil {
+			fail(w, err.Error()+" (message "+strconv.Itoa(i)+")")
+			return
+		}
+		items = append(items, move m)
+	}
+	rs, err := await a.g.Publish(topic, items[:])
+	if err != nil {
+		fail(w, err.Error())
+		return
+	}
+	var out pubResponse
+	worst := ""
+	failed := 0
+	for i := 0; i < len(rs); i++ {
+		out.Results = append(out.Results, pubResult{ID: rs[i].ID, Error: rs[i].Error, Duplicate: rs[i].Code == shard.Duplicate})
+		if rs[i].Error != "" {
+			failed++
+			worst = rs[i].Error
+		}
+	}
+	code := 200
+	if failed == len(rs) {
+		code = statusOf(worst) // nothing got in
+	}
+	reply(w, code, &out)
+}
+
+// ---- subscriptions ----
+
+type subList struct {
+	Subscriptions Vec[model.Sub] `json:"subscriptions"`
+}
+
+type pullRequest struct {
+	Max           int   `json:"max"`
+	WaitMs        int64 `json:"waitMs"`
+	AckDeadlineMs int64 `json:"ackDeadlineMs"`
+}
+
+type message struct {
+	AckID       string            `json:"ackId"`
+	ID          string            `json:"id"`
+	Tenant      string            `json:"tenant"`
+	OrderingKey string            `json:"orderingKey,omitempty"`
+	Attributes  map[string]string `json:"attributes,omitempty"`
+	Data        string            `json:"data"`
+	PublishedMs int64             `json:"publishedMs"`
+	Attempt     int               `json:"attempt"`
+}
+
+type pullResponse struct {
+	Messages Vec[message] `json:"messages"`
+}
+
+type settleRequest struct {
+	AckIDs  Vec[string] `json:"ackIds"`
+	DelayMs int64       `json:"delayMs"`
+	// DeadlineMs is the new time from now, for extend.
+	DeadlineMs int64 `json:"deadlineMs"`
+}
+
+type settleFailure struct {
+	AckID string `json:"ackId"`
+	Error string `json:"error"`
+}
+
+type settleResponse struct {
+	OK       int                `json:"ok"`
+	Failures Vec[settleFailure] `json:"failures"`
+}
+
+type countBody struct {
+	Count int `json:"count"`
+}
+
+func toMessage(p *const broker.Pulled) message {
+	attrs, data, _ := shard.DecodeBody(p.D.Body[:])
+	m := message{AckID: broker.AckID(p.Shard, &p.D), ID: broker.MessageID(p.Shard, p.D.Seq), Tenant: p.D.Tenant, OrderingKey: p.D.Key,
+		Data: base64.StdEncoding.EncodeToString(data[:]), PublishedMs: p.D.Pub, Attempt: int(p.D.Attempt)}
+	for i := 0; i < len(attrs); i++ {
+		m.Attributes[attrs[i].Key] = attrs[i].Value
+	}
+	return move m
+}
+
+func checkSub(s *model.Sub) string {
+	between := func(v, lo, hi int64) bool { return v >= lo && v <= hi }
+	if !between(s.AckDeadlineMs, model.MinAckMs, model.MaxAckMs) {
+		return "invalid: ackDeadlineMs is 100 ms to 1 hour"
+	}
+	if s.MaxAttempts < 0 || s.MaxAttempts > 1000 {
+		return "invalid: maxAttempts is 0 (no limit) to 1000"
+	}
+	if !between(s.MinBackoffMs, 0, 3_600_000) || !between(s.MaxBackoffMs, s.MinBackoffMs, 86_400_000) {
+		return "invalid: backoff: 0 <= minBackoffMs <= maxBackoffMs <= 1 day"
+	}
+	if !between(s.RetentionMs, 60_000, model.MaxRetainMs) {
+		return "invalid: retentionMs is 1 minute to 31 days"
+	}
+	if s.MaxTenantInflight < 0 {
+		return "invalid: maxTenantInflight"
+	}
+	if _, err := model.ParseFilter(s.Filter); err != nil {
+		return "invalid: " + err.Error()
+	}
+	if s.PushConcurrency < 1 || s.PushConcurrency > 10_000 {
+		return "invalid: pushConcurrency is 1 to 10000"
+	}
+	return checkEndpoint(s.PushEndpoint)
+}
+
+func checkEndpoint(s string) string {
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return "invalid: endpoint"
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || len(s) > 2048 {
+		return "invalid: an endpoint is an http or https URL"
+	}
+	return ""
+}
+
+async func (a *const API) subscriptions(w *http.ResponseWriter, r *http.Request, seg []const string) {
+	n := len(seg)
+	m := r.Method
+	cfg := a.g.Sh.Config()
+	if n == 2 && m == "GET" {
+		l := subList{Subscriptions: move cfg.Subs}
+		reply(w, 200, &l)
+		return
+	}
+	if n < 3 || !model.ValidName(seg[2]) {
+		fail(w, "invalid: subscription name")
+		return
+	}
+	name := seg[2]
+	s := model.Sub{AckDeadlineMs: model.DefaultAckMs, MinBackoffMs: model.DefaultMinBackMs, MaxBackoffMs: model.DefaultMaxBackMs,
+		RetentionMs: model.DefaultRetainMs, PushConcurrency: 16}
+	have := false
+	if x := cfg.SubByName(name); x != nil {
+		s = *x
+		have = true
+	}
+	if n == 3 && m == "PUT" {
+		// Over the present settings: what the body leaves out stays.
+		if err := decode(r, &s); err != nil {
+			fail(w, err.Error())
+			return
+		}
+		s.Name = name
+		if msg := checkSub(&s); msg != "" {
+			fail(w, msg)
+			return
+		}
+		if await a.admin1(w, meta.Cmd.PutSub(s)) {
+			done(w)
+		}
+		return
+	}
+	if !have {
+		fail(w, "not found: subscription "+name)
+		return
+	}
+	if n == 3 {
+		switch m {
+		case "GET":
+			reply(w, 200, &s)
+		case "DELETE":
+			if await a.admin1(w, meta.Cmd.DropSub(name)) {
+				done(w)
+			}
+		default:
+			bad(w, r)
+		}
+		return
+	}
+	op := m + " " + seg[3]
+	if n == 5 {
+		op += "/" + seg[4]
+	} else if n > 5 {
+		bad(w, r)
+		return
+	}
+	q := r.URL.Query()
+	limit := 100
+	if v := q.Get("limit"); v != "" {
+		if k, err := strconv.Atoi(v); err == nil && k > 0 && k <= 1000 {
+			limit = k
+		}
+	}
+	switch {
+	case op == "POST pull":
+		await a.pull(w, r, &s)
+	case op == "GET stream":
+		await a.stream(w, &s, q.Get("maxOutstanding"))
+	case op == "POST ack":
+		await a.settle(w, r, s.ID, broker.KindAck)
+	case op == "POST nack":
+		await a.settle(w, r, s.ID, broker.KindNack)
+	case op == "POST extend":
+		await a.settle(w, r, s.ID, broker.KindExtend)
+	case op == "GET backlog":
+		b, err := await a.g.Backlog(s.ID, limit)
+		if err != nil {
+			fail(w, err.Error())
+			return
+		}
+		reply(w, 200, &b)
+	case op == "GET dead":
+		d, err := await a.g.DeadLetters(s.ID, q.Get("tenant"), limit)
+		if err != nil {
+			fail(w, err.Error())
+			return
+		}
+		reply(w, 200, &d)
+	case op == "POST dead/redrive":
+		var x struct{ Tenant string `json:"tenant"`; Limit int `json:"limit"` }
+		if err := decode(r, &x); err != nil {
+			fail(w, err.Error())
+			return
+		}
+		k, err := await a.g.Redrive(s.ID, x.Tenant, max(0, x.Limit))
+		counted(w, k, err)
+	case op == "POST purge":
+		var x struct{ Tenant string `json:"tenant"`; DeadOnly bool `json:"deadOnly"`; All bool `json:"all"` }
+		if err := decode(r, &x); err != nil {
+			fail(w, err.Error())
+			return
+		}
+		if x.Tenant == "" && !x.All {
+			fail(w, "invalid: name a tenant, or say \"all\": true")
+			return
+		}
+		k, err := await a.g.Purge(s.ID, x.Tenant, x.DeadOnly)
+		counted(w, k, err)
+	case op == "POST seek":
+		var x struct{ TimeMs int64 `json:"timeMs"`; Snapshot string `json:"snapshot"` }
+		if err := decode(r, &x); err != nil {
+			fail(w, err.Error())
+			return
+		}
+		snap := uint32(0)
+		if x.Snapshot != "" {
+			if y := cfg.SnapshotByName(x.Snapshot); y != nil {
+				snap = y.ID
+			} else {
+				fail(w, "not found: snapshot "+x.Snapshot)
+				return
+			}
+		} else if x.TimeMs <= 0 {
+			fail(w, "invalid: seek to a timeMs or a snapshot")
+			return
+		}
+		k, err := await a.g.Seek(s.ID, x.TimeMs, snap)
+		counted(w, k, err)
+	case n == 5 && m == "GET" && seg[3] == "tenants":
+		t, err := await a.g.TenantStat(s.ID, seg[4])
+		if err != nil {
+			fail(w, err.Error())
+			return
+		}
+		reply(w, 200, &t)
+	default:
+		bad(w, r)
+	}
+}
+
+func counted(w *http.ResponseWriter, n int, err error) {
+	if err != nil {
+		fail(w, err.Error())
+		return
+	}
+	c := countBody{Count: n}
+	reply(w, 200, &c)
+}
+
+async func (a *const API) pull(w *http.ResponseWriter, r *http.Request, s *const model.Sub) {
+	q := pullRequest{Max: 10}
+	if err := decode(r, &q); err != nil {
+		fail(w, err.Error())
+		return
+	}
+	if q.Max < 1 || q.Max > model.MaxPullBatch || q.WaitMs < 0 || (q.AckDeadlineMs != 0 && (q.AckDeadlineMs < model.MinAckMs || q.AckDeadlineMs > model.MaxAckMs)) {
+		fail(w, fmt.Sprintf("invalid: max is 1 to %d, ackDeadlineMs 100 ms to 1 hour", model.MaxPullBatch))
+		return
+	}
+	got := await a.g.Pull(s.ID, q.Max, min(q.WaitMs, maxWaitMs), q.AckDeadlineMs, 0, Vec[uint64]{})
+	var out pullResponse
+	for i := 0; i < len(got); i++ {
+		out.Messages = append(out.Messages, toMessage(&got[i]))
+	}
+	reply(w, 200, &out)
+}
+
+async func flush(w *http.ResponseWriter) error {
+	rc := http.NewResponseController(w)
+	return await rc.Flush()
+}
+
+// stream sends deliveries as lines of JSON for as long as the client
+// listens, at most maxOutstanding unsettled at a time; an empty line now
+// and then shows that the connection lives.
+async func (a *const API) stream(w *http.ResponseWriter, s *const model.Sub, limit0 string) {
+	limit := 100
+	if limit0 != "" {
+		k, err := strconv.Atoi(limit0)
+		if err != nil || k < 1 || k > 10_000 {
+			fail(w, "invalid: maxOutstanding is 1 to 10000")
+			return
+		}
+		limit = k
+	}
+	st, err := a.g.OpenStream(limit)
+	if err != nil {
+		fail(w, "unavailable: "+err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.WriteHeader(200)
+	if ferr := await flush(w); ferr != nil {
+		return
+	}
+	for !a.g.Sh.Stopping() {
+		got := await a.g.Next(&st, s.ID, 5000, 0)
+		var b Vec[byte]
+		for i := 0; i < len(got); i++ {
+			m := toMessage(&got[i])
+			if line, jerr := json.Marshal(&m); jerr == nil {
+				b = append(b, line[:]...)
+				b.push('\n')
+			}
+		}
+		if len(got) == 0 {
+			b.push('\n')
+		}
+		if _, werr := w.Write(b[:]); werr != nil {
+			return
+		}
+		if ferr := await flush(w); ferr != nil {
+			return // gone: what it had is delivered again when the leases end
+		}
+	}
+}
+
+async func (a *const API) settle(w *http.ResponseWriter, r *http.Request, sub uint32, kind uint8) {
+	q := settleRequest{DelayMs: -1}
+	if err := decode(r, &q); err != nil {
+		fail(w, err.Error())
+		return
+	}
+	if len(q.AckIDs) == 0 || len(q.AckIDs) > 10_000 {
+		fail(w, "invalid: 1 to 10000 ackIds")
+		return
+	}
+	ms := q.DelayMs
+	if kind == broker.KindExtend {
+		ms = q.DeadlineMs
+		if ms < 0 || ms > model.MaxAckMs {
+			fail(w, "invalid: deadlineMs is 0 to 1 hour")
+			return
+		}
+	} else if ms > model.MaxRetainMs {
+		fail(w, "invalid: delayMs is at most 31 days")
+		return
+	}
+	rs := await a.g.Settle(sub, kind, ms, q.AckIDs[:])
+	out := settleResponse{OK: 0}
+	down := 0
+	for i := 0; i < len(rs); i++ {
+		if rs[i] == "" {
+			out.OK++
+			continue
+		}
+		if strings.HasPrefix(rs[i], "unavailable:") {
+			down++
+		}
+		out.Failures = append(out.Failures, settleFailure{AckID: q.AckIDs[i], Error: rs[i]})
+	}
+	code := 200
+	if down == len(rs) {
+		code = 503
+	}
+	reply(w, code, &out)
+}
+
+// ---- snapshots, tenants, cluster ----
+
+type snapList struct {
+	Snapshots Vec[model.Snapshot] `json:"snapshots"`
+}
+
+async func (a *const API) snapshots(w *http.ResponseWriter, r *http.Request, seg []const string) {
+	if len(seg) == 2 && r.Method == "GET" {
+		c := a.g.Sh.Config()
+		l := snapList{Snapshots: move c.Snapshots}
+		reply(w, 200, &l)
+		return
+	}
+	if len(seg) != 3 || !model.ValidName(seg[2]) {
+		bad(w, r)
+		return
+	}
+	switch r.Method {
+	case "PUT":
+		var x struct{ Subscription string `json:"subscription"`; TtlMs int64 `json:"ttlMs"` }
+		if err := decode(r, &x); err != nil {
+			fail(w, err.Error())
+			return
+		}
+		if x.TtlMs == 0 {
+			x.TtlMs = model.DefaultRetainMs
+		}
+		if x.TtlMs < 0 || x.TtlMs > model.MaxRetainMs {
+			fail(w, "invalid: ttlMs is at most 31 days")
+			return
+		}
+		if await a.admin1(w, meta.Cmd.PutSnap{Name: seg[2], Sub: x.Subscription, ExpiresMs: time.Now().UnixMilli() + x.TtlMs}) {
+			done(w)
+		}
+	case "DELETE":
+		if await a.admin1(w, meta.Cmd.DropSnap(seg[2])) {
+			done(w)
+		}
+	default:
+		bad(w, r)
+	}
+}
+
+type tenantBody struct {
+	model.Policy
+	Shards int `json:"shards"`
+}
+
+async func (a *const API) tenants(w *http.ResponseWriter, r *http.Request, seg []const string) {
+	if len(seg) != 3 || r.Method != "PUT" || seg[2] == "" || len(seg[2]) > model.MaxKeyBytes {
+		bad(w, r)
+		return
+	}
+	tenant := seg[2]
+	x := tenantBody{Policy: model.DefaultPolicy()}
+	if err := decode(r, &x); err != nil {
+		fail(w, err.Error())
+		return
+	}
+	p := x.Policy
+	if p.Weight < 10 || p.Weight > 10_000 || p.MaxInflight < 0 || p.DeliverPerSec < 0 || p.PublishPerSec < 0 || p.MaxBacklog < 0 || x.Shards < 0 {
+		fail(w, "invalid: weight is 10 to 10000 (100 = normal), limits are not negative")
+		return
+	}
+	if msg := checkEndpoint(p.PushEndpoint); msg != "" {
+		fail(w, msg)
+		return
+	}
+	if x.Shards > 0 {
+		if !await a.admin1(w, meta.Cmd.Split(model.Split{Tenant: tenant, Ways: x.Shards})) {
+			return
+		}
+	}
+	if err := await a.g.SetPolicy(tenant, p); err != nil {
+		fail(w, err.Error())
+		return
+	}
+	done(w)
+}
+
+type clusterNode struct {
+	meta.Node
+	Alive bool `json:"alive"`
+	Leads int  `json:"leads"`
+}
+
+type clusterBody struct {
+	Self   string                `json:"self"`
+	Shards int                   `json:"shards"`
+	Meta   string                `json:"metaLeader"`
+	Config uint64                `json:"configVersion"`
+	Nodes  Vec[clusterNode]      `json:"nodes"`
+	Local  Vec[broker.GroupStat] `json:"local"`
+}
+
+async func (a *const API) cluster(w *http.ResponseWriter, r *http.Request, seg []const string) {
+	n := len(seg)
+	if n == 2 && r.Method == "GET" {
+		out := clusterBody{Self: a.g.Sh.Self, Shards: a.g.Sh.Shards(), Meta: a.g.Sh.Leader(0).Node, Config: a.g.Sh.CfgVersion(), Local: a.g.Sh.Stats()}
+		var ns Vec[meta.Node]
+		a.g.Sh.Meta.With(func(m *meta.State) { ns = append(ns, m.Nodes[:]...) })
+		for _, x := range ns {
+			leads := 0
+			for s := 1; s <= out.Shards; s++ {
+				if a.g.Sh.Leader(uint64(s)).Node == x.ID {
+					leads++
+				}
+			}
+			out.Nodes = append(out.Nodes, clusterNode{Node: x, Alive: a.g.Sh.Alive(x.ID), Leads: leads})
+		}
+		reply(w, 200, &out)
+		return
+	}
+	if n == 4 && seg[2] == "nodes" && r.Method == "DELETE" {
+		if await a.admin1(w, meta.Cmd.DropNode(seg[3])) {
+			done(w)
+		}
+		return
+	}
+	if n == 5 && seg[2] == "nodes" && r.Method == "POST" && (seg[4] == "drain" || seg[4] == "undrain") {
+		if await a.admin1(w, meta.Cmd.Drain{ID: seg[3], On: seg[4] == "drain"}) {
+			done(w)
+		}
+		return
+	}
+	bad(w, r)
+}

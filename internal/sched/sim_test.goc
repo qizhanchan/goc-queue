@@ -1,0 +1,197 @@
+package sched
+
+import (
+	"fmt"
+	"slices"
+	"testing"
+
+	"github.com/qizhanchan/goc-queue/internal/model"
+)
+
+// The simulator: tenants publish, a fixed number of consumers each work on
+// one message at a time, and time is virtual, so a run is exact and quick.
+
+type rng struct{ s uint64 }
+
+func (r *rng) next() uint64 {
+	r.s ^= r.s << 13
+	r.s ^= r.s >> 7
+	r.s ^= r.s << 17
+	return r.s
+}
+
+type scenario struct {
+	tenants   int
+	ms        int64 // length
+	perMs     int   // messages of small tenants per ms
+	bigPerMs  int   // of the big one
+	bigStart  int   // its backlog at the start
+	consumers int
+	service   int64 // ms per message
+	bigSlow   int64 // ms per message of the big tenant
+	failBig   bool
+	fifo      bool // everybody in one queue: what fairness is measured against
+}
+
+type outcome struct {
+	p50, p99, max int64
+	small, big    int
+}
+
+type busy struct {
+	until int64
+	seq   uint64
+	lease uint32
+}
+
+func simulate(sc *const scenario) outcome {
+	bigName := "big"
+	if sc.fifo {
+		bigName = "all"
+	}
+	c := sub()
+	c.MinBackoffMs, c.MaxBackoffMs = 10, 1000
+	s := New(c, 0)
+	r := rng{s: 88172645463325252}
+	seq := uint64(0)
+	pub := map[uint64]int64{} // small tenants' messages: when published
+	big := map[uint64]bool{}
+	for i := 0; i < sc.bigStart; i++ {
+		seq++
+		big[seq] = true
+		s.Add(0, seq, bigName, "", 1, 0, 500, 0, normal)
+	}
+	var work Vec[busy]
+	for i := 0; i < sc.consumers; i++ {
+		work.push(busy{until: int64(i) % sc.service})
+	}
+	var lat Vec[int64]
+	var out outcome
+	for now := int64(0); now < sc.ms; now++ {
+		for i := 0; i < sc.perMs; i++ {
+			seq++
+			pub[seq] = now
+			name := bigName
+			if !sc.fifo {
+				name = fmt.Sprintf("shop-%d", r.next()%uint64(sc.tenants))
+			}
+			s.Add(now, seq, name, "", 1, 0, 500, 0, normal)
+		}
+		for i := 0; i < sc.bigPerMs; i++ {
+			seq++
+			big[seq] = true
+			s.Add(now, seq, bigName, "", 1, 0, 500, 0, normal)
+		}
+		_ = s.Tick(now)
+		for i := 0; i < len(work); i++ {
+			if work[i].until > now {
+				continue
+			}
+			if q := work[i].seq; q != 0 {
+				if big[q] && sc.failBig {
+					_ = s.Fail(q, work[i].lease, now, -1)
+				} else {
+					s.Done(q, now)
+				}
+				work[i].seq = 0
+			}
+			if p := s.Next(now, 60000, 0, always); p != nil {
+				ms := sc.service
+				if big[p.Seq] {
+					out.big++
+					ms = sc.bigSlow
+				} else {
+					out.small++
+					lat.push(now - pub[p.Seq])
+				}
+				work[i] = busy{until: now + ms, seq: p.Seq, lease: p.Lease}
+			}
+		}
+	}
+	slices.Sort(lat[:])
+	n := len(lat)
+	out.p50, out.p99, out.max = lat[n/2], lat[n*99/100], lat[n-1]
+	return out
+}
+
+// 100k shops share 20 consumers' worth of load per ms; a big one then
+// brings four times their traffic and an hour's backlog.
+func TestNoisyNeighbour(t *testing.T) {
+	calm := scenario{tenants: 100_000, ms: 20_000, perMs: 4, consumers: 100, service: 10, bigSlow: 10}
+	base := simulate(&calm)
+	loud := calm
+	loud.bigPerMs, loud.bigStart = 16, 200_000
+	got := simulate(&loud)
+	slow := loud
+	slow.bigSlow = 200 // and each of its messages takes twenty times as long
+	got2 := simulate(&slow)
+	one := loud
+	one.fifo, one.bigStart = true, 50_000 // or no small shop is served at all
+	queue := simulate(&one)
+	t.Logf("one queue for all: p50 %d p99 %d max %d ms", queue.p50, queue.p99, queue.max)
+	if queue.p99 < 4000 {
+		t.Fatalf("the scenario is no test: a plain queue does it in %d ms", queue.p99)
+	}
+	t.Logf("alone: p50 %d p99 %d max %d ms; with a big shop: p50 %d p99 %d max %d ms; a big slow one: p50 %d p99 %d max %d ms",
+		base.p50, base.p99, base.max, got.p50, got.p99, got.max, got2.p50, got2.p99, got2.max)
+	if got.p99 > 2*base.p99+2 {
+		t.Fatalf("p99 of small shops went from %d to %d ms", base.p99, got.p99)
+	}
+	if got.small < base.small*99/100 || got.big < 100_000 {
+		t.Fatalf("small shops got %d of %d; the big one %d", got.small, base.small, got.big)
+	}
+	if got2.p99 > 50 || got2.small < base.small*98/100 {
+		t.Fatalf("a slow big shop: p99 %d ms, %d of %d served", got2.p99, got2.small, base.small)
+	}
+}
+
+// A tenant whose every message fails does not slow the others down.
+func TestFailingTenant(t *testing.T) {
+	good := scenario{tenants: 1000, ms: 20_000, perMs: 8, consumers: 100, service: 10, bigSlow: 10}
+	base := simulate(&good)
+	bad := good
+	bad.bigPerMs, bad.bigStart, bad.failBig = 8, 10_000, true
+	got := simulate(&bad)
+	t.Logf("others served: %d without, %d with a failing tenant; p99 %d -> %d ms", base.small, got.small, base.p99, got.p99)
+	if got.small < base.small*9/10 {
+		t.Fatalf("others fell from %d to %d", base.small, got.small)
+	}
+}
+
+// Tenants with a standing backlog share in proportion to their weights,
+// whatever the size of their messages.
+func TestJain(t *testing.T) {
+	weights := func(name string) model.Policy {
+		p := model.DefaultPolicy()
+		p.Weight = 50 + int(name[1]-'a')*50
+		return p
+	}
+	s := New(sub(), 0)
+	seq := uint64(0)
+	who := map[uint64]int{}
+	bytes := map[uint64]float64{}
+	for k := 0; k < 20; k++ {
+		for i := 0; i < 4000; i++ {
+			seq++
+			size := 200 + (k%5)*1500
+			who[seq], bytes[seq] = k, float64(size+baseCost)
+			s.Add(0, seq, fmt.Sprintf("t%c%d", rune('a'+k%4), k), "", 1, 0, size, 0, weights)
+		}
+	}
+	var got [20]float64
+	for i := 0; i < 15000; i++ {
+		p := s.Next(0, 1000, 0, always) ?? panic("empty")
+		got[who[p.Seq]] += bytes[p.Seq] / float64(50+who[p.Seq]%4*50)
+		s.Done(p.Seq, 0)
+	}
+	sum, sq := 0.0, 0.0
+	for _, x := range got {
+		sum += x
+		sq += x * x
+	}
+	j := sum * sum / (20 * sq)
+	t.Logf("Jain index %.4f", j)
+	if j < 0.95 {
+		t.Fatalf("Jain index %.4f", j)
+	}
+}

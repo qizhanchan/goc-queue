@@ -1,0 +1,252 @@
+package broker
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"net/http"
+	"shared"
+	"strconv"
+	"strings"
+	"time"
+
+	"exec"
+	"future"
+
+	"github.com/qizhanchan/goc-queue/internal/meta"
+	"github.com/qizhanchan/goc-queue/internal/model"
+	"github.com/qizhanchan/goc-queue/internal/shard"
+)
+
+// Push subscriptions: each node delivers for the shards it leads, by HTTP
+// POST. A 2xx answer acks. Endpoints usually belong to the tenants (an app
+// of each shop), so failures are contained per tenant: after a few in a row
+// the tenant is held back for a while, and everybody else goes on.
+
+const (
+	pushTimeout  = 15 * time.Second
+	breakAfter   = 5
+	coolMin      = int64(5_000)
+	coolMax      = int64(300_000)
+	pushIdleWait = int64(1000)
+)
+
+type breaker struct {
+	fails int
+	cool  int64
+}
+
+type pushSub struct {
+	active  int
+	tenants map[string]breaker
+	running bool
+}
+
+type pusher struct {
+	g    Gateway
+	key  string
+	subs shared.Var[map[uint32]pushSub]
+}
+
+// Background runs a node's own chores on an event loop until the node
+// stops: push deliveries, and dropping snapshots that expired.
+async func (n *const Node) Background(rt exec.Rt, signKey string) {
+	p := pusher{g: n.Gateway(rt), key: signKey, subs: shared.NewVar[map[uint32]pushSub](map[uint32]pushSub{})}
+	h := shared.NewPtr(move p)
+	last := nowMs()
+	for !n.Sh.Stopping() {
+		cfg := n.Sh.Config()
+		for i := 0; i < len(cfg.Subs); i++ {
+			s := &cfg.Subs[i]
+			if s.PushEndpoint == "" {
+				continue
+			}
+			start := false
+			id := s.ID
+			h.subs.With(func(m *map[uint32]pushSub) {
+				if &(*m)[id] == nil {
+					(*m)[id] = pushSub{}
+				}
+				if x := &(*m)[id]; x != nil {
+					start = !x.running
+					x.running = true
+				}
+			})
+			if start {
+				rt.Spawn(future.New(feed(h, id)))
+			}
+		}
+		if now := nowMs(); now-last > 10_000 {
+			last = now
+			if n.Sh.Leader(metaGroup).Node == n.Sh.Self {
+				for i := 0; i < len(cfg.Snapshots); i++ {
+					if cfg.Snapshots[i].ExpiresMs <= now {
+						c := meta.Cmd.DropSnap(cfg.Snapshots[i].Name)
+						_ = await h.g.Admin(&c)
+					}
+				}
+			}
+		}
+		await rt.Sleep(200 * time.Millisecond)
+	}
+}
+
+// feed keeps up to the subscription's concurrency of POSTs going.
+async func feed(p shared.Ptr[pusher], sub uint32) {
+	for !p.g.Sh.Stopping() {
+		cfg := p.g.Sh.Config()
+		room := 0
+		for i := 0; i < len(cfg.Subs); i++ {
+			if cfg.Subs[i].ID == sub && cfg.Subs[i].PushEndpoint != "" {
+				room = cfg.Subs[i].PushConcurrency
+			}
+		}
+		if room <= 0 {
+			break // deleted, or a pull subscription now
+		}
+		p.subs.With(func(m *map[uint32]pushSub) {
+			if x := &(*m)[sub]; x != nil {
+				room -= x.active
+			}
+		})
+		if room <= 0 {
+			await p.g.rt.Sleep(2 * time.Millisecond)
+			continue
+		}
+		led := p.g.Sh.led()
+		if len(led) == 0 {
+			await p.g.rt.Sleep(200 * time.Millisecond)
+			continue
+		}
+		got := await p.g.Pull(sub, min(room, 100), pushIdleWait, 0, 0, move led)
+		n := len(got)
+		p.subs.With(func(m *map[uint32]pushSub) {
+			if x := &(*m)[sub]; x != nil {
+				x.active += n
+			}
+		})
+		for len(got) > 0 {
+			d := got.Pop() ?? panic("push")
+			p.g.rt.Spawn(future.New(post(p, sub, move d)))
+		}
+	}
+	p.subs.With(func(m *map[uint32]pushSub) {
+		if x := &(*m)[sub]; x != nil {
+			x.running = false
+		}
+	})
+}
+
+async func post(p shared.Ptr[pusher], sub uint32, move d Pulled) {
+	err := await p.send(&d)
+	id := AckID(d.Shard, &d.D)
+	kind := KindAck
+	c := &p.g.Sh.Count
+	if err != nil {
+		kind = KindNack
+		_ = c.PushFailed.Get().Add(1)
+	} else {
+		_ = c.Pushed.Get().Add(1)
+	}
+	cool := int64(0)
+	tenant := d.D.Tenant
+	ok := err == nil
+	p.subs.With(func(m *map[uint32]pushSub) {
+		if x := &(*m)[sub]; x != nil {
+			x.active--
+			if ok {
+				delete(x.tenants, tenant)
+				return
+			}
+			if &x.tenants[tenant] == nil {
+				x.tenants[tenant] = breaker{}
+			}
+			if b := &x.tenants[tenant]; b != nil {
+				b.fails++
+				if b.fails >= breakAfter {
+					// Let one through after the pause: its success closes the
+					// breaker, its failure doubles the pause.
+					b.fails = breakAfter - 1
+					b.cool = min(max(b.cool*2, coolMin), coolMax)
+					cool = b.cool
+				}
+			}
+		}
+	})
+	if cool > 0 {
+		call := newCall(&p.g.rt, 1)
+		p.g.net.Ask(d.Shard, Req.Cool{Sub: sub, Tenant: tenant, Ms: cool}, call, 0)
+		_ = await call.wait(p.g.rt, askLimit)
+	}
+	_ = await p.g.Settle(sub, kind, -1, []const string{id})
+}
+
+async func (p *const pusher) send(d *const Pulled) error {
+	attrs, data, ok := shard.DecodeBody(d.D.Body[:])
+	if !ok {
+		return fmt.Errorf("damaged body")
+	}
+	text := string(move data)
+	body := strings.NewReader(text)
+	req, err := http.NewRequest("POST", d.D.Endpoint, &body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("X-GQ-Message-Id", MessageID(d.Shard, d.D.Seq))
+	req.Header.Set("X-GQ-Tenant", headerSafe(d.D.Tenant))
+	req.Header.Set("X-GQ-Attempt", strconv.Itoa(int(d.D.Attempt)))
+	for i := 0; i < len(attrs); i++ {
+		if attrName(attrs[i].Key) {
+			req.Header.Set("X-GQ-Attr-"+attrs[i].Key, headerSafe(attrs[i].Value))
+		}
+	}
+	if p.key != "" {
+		// Over time and body, so the receiver can refuse old copies.
+		at := strconv.FormatInt(nowMs(), 10)
+		mac := hmac.New(sha256.New, []const byte(p.key))
+		_, _ = mac.Write([]const byte(at + "."))
+		_, _ = mac.Write([]const byte(text))
+		sum := mac.Sum(Vec[byte]{})
+		req.Header.Set("X-GQ-Time", at)
+		req.Header.Set("X-GQ-Signature", "sha256="+hex.EncodeToString(sum[:]))
+	}
+	c := http.NewClient(p.g.rt)
+	c.Timeout = pushTimeout
+	// A redirect could lead anywhere, the inside of our network included.
+	c.CheckRedirect = Box(func(r *http.Request, via []const http.Request) error { return http.ErrUseLastResponse })
+	resp, derr := await c.Do(&req)
+	if derr != nil {
+		return derr
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return fmt.Errorf("status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func attrName(s string) bool { return model.ValidName(s) && !strings.Contains(s, ".") && len(s) <= 64 }
+
+func headerSafe(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] >= 0x7f {
+			return strconv.QuoteToASCII(s)
+		}
+	}
+	return s
+}
+
+// led lists the shards this node leads.
+func (s *const Shared) led() Vec[uint64] {
+	var out Vec[uint64]
+	self := s.Self
+	s.dir.With(func(d *directory) {
+		for g, l := range d.leaders {
+			if g != metaGroup && l.Node == self {
+				out.push(g)
+			}
+		}
+	})
+	return move out
+}

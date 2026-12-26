@@ -3,7 +3,7 @@
 用 [goc](https://github.com/qizhanchan/goc) 写的分布式消息队列，功能对标 Google Cloud Pub/Sub，侧重电商平台上**大量小店铺**的场景：
 
 - **微型队列**：每个店铺在每个订阅下都有自己的队列，首次发布时自动出现，排空后不占状态。百万店铺不需要百万个 topic。
-- **公平**：大店的积压不会挡住小店；下游慢或失败的店铺只影响自己。
+- **公平**：投递按店铺轮转，积压空间按店铺限占，发布者自己标的优先级只在店内生效；下游慢或失败的店铺只影响自己。
 - **分布式**：按店铺分片，每个分片一个 raft 组，多个分片共用线程、日志和连接。
 
 ## 快速开始
@@ -27,10 +27,12 @@ bin/gqctl backlog billing
 
 ```bash
 P=n1=127.0.0.1:9081,n2=127.0.0.1:9082,n3=127.0.0.1:9083
-bin/gqd -id n1 -dir d1 -http 127.0.0.1:8081 -rpc 127.0.0.1:9081 -peers $P &
-bin/gqd -id n2 -dir d2 -http 127.0.0.1:8082 -rpc 127.0.0.1:9082 -peers $P &
-bin/gqd -id n3 -dir d3 -http 127.0.0.1:8083 -rpc 127.0.0.1:9083 -peers $P &
+bin/gqd -id n1 -dir d1 -http 127.0.0.1:8081 -rpc 127.0.0.1:9081 -peers $P -bootstrap &
+bin/gqd -id n2 -dir d2 -http 127.0.0.1:8082 -rpc 127.0.0.1:9082 -peers $P -bootstrap &
+bin/gqd -id n3 -dir d3 -http 127.0.0.1:8083 -rpc 127.0.0.1:9083 -peers $P -bootstrap &
 ```
+
+`-bootstrap` 只在**第一次**建集群时用，之后重启去掉它。丢了数据的节点会被拒绝，要换一个新 id 用 `-join` 加入，再移除旧 id；在 `gqctl cluster` 里全部显示 SETTLED 之前，不要停别的节点。
 
 客户端可以连任何节点。之后加入节点用 `-join <任一节点的 rpc 地址>`；下线先 `gqctl drain n1`，等它没有分片了再 `gqctl rm-node n1`。
 

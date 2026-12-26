@@ -128,6 +128,7 @@ type shardStat struct {
 	Tenants  int    `json:"tenants"`
 	Queued   int    `json:"queued"`
 	Inflight int    `json:"inflight"`
+	Settled  bool   `json:"settled"`
 }
 
 type cluster struct {
@@ -148,10 +149,10 @@ func showCluster() {
 	for _, n := range c.Nodes {
 		fmt.Printf("%-12s %-22s %-22s %-6v %-9v %d\n", n.ID, n.RPC, n.HTTP, n.Alive, n.Draining, n.Leads)
 	}
-	fmt.Printf("\non %s:\n%-6s %-12s %10s %10s %10s %10s %10s\n", c.Self, "SHARD", "LEADER", "APPLIED", "MESSAGES", "TENANTS", "QUEUED", "INFLIGHT")
+	fmt.Printf("\non %s:\n%-6s %-12s %10s %10s %10s %10s %10s %8s\n", c.Self, "SHARD", "LEADER", "APPLIED", "MESSAGES", "TENANTS", "QUEUED", "INFLIGHT", "SETTLED")
 	for _, s := range c.Local {
 		if s.Shard > 0 {
-			fmt.Printf("%-6d %-12s %10d %10d %10d %10d %10d\n", s.Shard, s.Leader, s.Applied, s.Messages, s.Tenants, s.Queued, s.Inflight)
+			fmt.Printf("%-6d %-12s %10d %10d %10d %10d %10d %8v\n", s.Shard, s.Leader, s.Applied, s.Messages, s.Tenants, s.Queued, s.Inflight, s.Settled)
 		}
 	}
 }

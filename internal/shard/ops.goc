@@ -20,6 +20,7 @@ const (
 	opPurge   = 8
 	opSeek    = 9
 	opSweep   = 10
+	opAckOnce = 11
 )
 
 // Result codes.
@@ -88,13 +89,35 @@ func PutAck(b *Vec[byte], sub uint32, seqs []const uint64) {
 	}
 }
 
-// PutFail records how often a message has failed, so the count survives a
-// change of leader.
-func PutFail(b *Vec[byte], sub uint32, seq uint64, attempts uint32) {
+// Token names a delivery: the leader's term and its number there.
+type Token struct {
+	Seq   uint64
+	Term  uint64
+	Lease uint32
+}
+
+// PutAckOnce acks for an exactly-once subscription. The deliveries are
+// remembered for a while, so an ack repeated because its answer got lost is
+// told from one that came too late.
+func PutAckOnce(b *Vec[byte], sub uint32, ts []const Token) {
+	b.push(opAckOnce)
+	codec.PutU(b, uint64(sub))
+	codec.PutU(b, uint64(len(ts)))
+	for _, t := range ts {
+		codec.PutU(b, t.Seq)
+		codec.PutU(b, t.Term)
+		codec.PutU(b, uint64(t.Lease))
+	}
+}
+
+// PutFail records how often a message has failed and when it is due again,
+// so both survive a change of leader.
+func PutFail(b *Vec[byte], sub uint32, seq uint64, attempts uint32, due int64) {
 	b.push(opFail)
 	codec.PutU(b, uint64(sub))
 	codec.PutU(b, seq)
 	codec.PutU(b, uint64(attempts))
+	codec.PutI(b, due)
 }
 
 // PutDead moves a message to the subscription's dead letters.

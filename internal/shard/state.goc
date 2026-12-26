@@ -18,7 +18,11 @@ import (
 const (
 	// DedupWindowMs is how long a dedup id is remembered.
 	DedupWindowMs = int64(10 * 60 * 1000)
-	sweepBudget   = 50_000
+	// AckWindowMs is how long the deliveries exactly-once acks named are.
+	AckWindowMs = int64(60_000)
+	sweepBudget = 50_000
+	// BroadMsgs is how many of a tenant's messages count towards breadth.
+	BroadMsgs = int64(64)
 )
 
 // Msg is a stored message's index entry; its body is in the store.
@@ -26,6 +30,7 @@ type Msg struct {
 	Loc    store.Loc
 	Topic  uint32
 	Prio   uint8
+	Broad  bool // counted in breadth
 	Pend   uint64 // a bit per slot (subscription or snapshot) that needs it
 	Pub    int64
 	Due    int64
@@ -38,12 +43,34 @@ type DeadInfo struct {
 	At       int64
 }
 
+// Fail is a message that failed: how often, and when it is due again.
+type Fail struct {
+	N   uint32
+	Due int64
+}
+
+type ackMark struct {
+	term  uint64
+	lease uint32
+	at    int64
+}
+
+type ackItem struct {
+	seq uint64
+	at  int64
+}
+
 type SubState struct {
 	Cfg    model.Sub
 	Filter model.Filter
-	// Fails holds failed-delivery counts, only of messages that have any.
-	Fails map[uint64]uint32
+	// Fails has only the messages that failed.
+	Fails map[uint64]Fail
 	Dead  map[uint64]DeadInfo
+	// acked are the deliveries acked lately (exactly-once only), ackQ the
+	// same in order of time.
+	acked    map[uint64]ackMark
+	ackQ     Vec[ackItem]
+	ackQHead int
 }
 
 type holder struct {
@@ -54,11 +81,15 @@ type holder struct {
 type topicState struct {
 	cfg     model.Topic
 	holders Vec[holder]
+	subs    Vec[uint32]
+	// horizon: no message younger than this can expire (ms).
+	horizon int64
 }
 
 type Tenant struct {
 	Name   string
 	Msgs   int64
+	Bytes  int64
 	// Policy is boxed: few of a million tenants have one.
 	Policy ?sync.Ref[model.Policy]
 }
@@ -73,6 +104,8 @@ type Ev enum {
 	Added  uint64
 	Acked  struct{ Sub uint32; Seq uint64 }
 	Died   struct{ Sub uint32; Seq uint64 }
+	Queued struct{ Sub uint32; Seq uint64 } // to be delivered again
+	Purged struct{ Sub uint32; Tenant string }
 	Reload uint32 // the subscription's queue changed as a whole
 	Config
 	Policy string
@@ -91,11 +124,16 @@ type State struct {
 	dedup     map[string]uint64
 	dedupQ    Vec[dedupItem]
 	dedupHead int
+	// breadth is a topic's messages, of each tenant only the first few: what
+	// it takes up beyond single tenants that flood. Not replicated.
+	breadth   map[uint32]int64
 	peak      int // most messages held since the tables were last rebuilt
 
 	// Events collects changes when Watch is set (on the leader).
 	Watch  bool
 	Events Vec[Ev]
+	// Expired counts deliveries given up for their age, on this replica.
+	Expired uint64
 	// Err is a store failure: the replica cannot go on.
 	Err error
 }
@@ -137,11 +175,27 @@ func (s *State) Apply(data []const byte) Vec[Result] {
 				}
 			}
 			out = append(out, Result{N: hit})
+		case opAckOnce:
+			sub := uint32(d.U())
+			n := d.Count()
+			hit := 0
+			for i := 0; i < n && !d.Bad(); i++ {
+				seq := d.U()
+				term := d.U()
+				if s.ackOnce(sub, seq, ackMark{term: term, lease: uint32(d.U()), at: now}) {
+					hit++
+				}
+			}
+			out = append(out, Result{N: hit})
 		case opFail, opDead:
 			sub := uint32(d.U())
 			seq := d.U()
 			att := uint32(d.U())
-			out = append(out, s.fail(sub, seq, att, op == opDead, now))
+			due := int64(0)
+			if op == opFail {
+				due = d.I()
+			}
+			out = append(out, s.fail(sub, seq, att, due, op == opDead, now))
 		case opConfig:
 			c := model.GetConfig(&d)
 			if !d.Bad() {
@@ -243,11 +297,12 @@ func (s *State) publish(now int64, p *const Pub) Result {
 	if len(s.Msgs) >= s.peak {
 		s.peak = len(s.Msgs) + 1
 	}
-	s.Msgs[seq] = Msg{Loc: loc, Topic: p.Topic, Prio: p.Prio, Pend: pend, Pub: now, Due: due, Tenant: tenant, Key: p.Key}
+	s.Msgs[seq] = Msg{Loc: loc, Topic: p.Topic, Prio: p.Prio, Broad: s.broad(p.Topic, tenant), Pend: pend, Pub: now, Due: due, Tenant: tenant, Key: p.Key}
 	if t := &s.Tenants[tenant]; t != nil {
 		t.Msgs++
+		t.Bytes += int64(loc.Len)
 	} else {
-		s.Tenants[tenant] = Tenant{Name: tenant, Msgs: 1}
+		s.Tenants[tenant] = Tenant{Name: tenant, Msgs: 1, Bytes: int64(loc.Len)}
 	}
 	if pend != 0 {
 		s.emit(Ev.Added(seq))
@@ -310,9 +365,16 @@ func (s *State) remove(seq uint64) {
 	}
 	m := taken
 	s.Store.Free(m.Loc)
+	if m.Broad {
+		s.breadth[m.Topic]--
+		if s.breadth[m.Topic] <= 0 {
+			delete(s.breadth, m.Topic)
+		}
+	}
 	empty := false
 	if t := &s.Tenants[m.Tenant]; t != nil {
 		t.Msgs--
+		t.Bytes -= int64(m.Loc.Len)
 		empty = t.Msgs <= 0 && t.Policy == nil
 	}
 	if empty {
@@ -339,6 +401,66 @@ func (s *State) ack(sub uint32, seq uint64, now int64) bool {
 	return true
 }
 
+func (s *State) ackOnce(sub uint32, seq uint64, m ackMark) bool {
+	if !s.ack(sub, seq, m.at) {
+		return false
+	}
+	if ss := &s.Subs[sub]; ss != nil {
+		ss.acked[seq] = m
+		ss.ackQ = append(ss.ackQ, ackItem{seq: seq, at: m.at})
+		for ss.ackQHead < len(ss.ackQ) && ss.ackQ[ss.ackQHead].at+AckWindowMs <= m.at {
+			old := ss.ackQ[ss.ackQHead]
+			ss.ackQHead++
+			if ss.acked[old.seq].at == old.at {
+				delete(ss.acked, old.seq)
+			}
+		}
+		if ss.ackQHead > 1024 && ss.ackQHead*2 > len(ss.ackQ) {
+			var rest Vec[ackItem]
+			rest = append(rest, ss.ackQ[ss.ackQHead:]...)
+			ss.ackQ = move rest
+			ss.ackQHead = 0
+		}
+	}
+	return true
+}
+
+// AckedBy reports whether it was this very delivery that was acked.
+func (s *const State) AckedBy(sub uint32, seq, term uint64, lease uint32) bool {
+	if ss := &s.Subs[sub]; ss != nil {
+		if m := &ss.acked[seq]; m != nil {
+			return m.term == term && m.lease == lease
+		}
+	}
+	return false
+}
+
+// SubsOf lists the subscriptions of a topic.
+func (s *const State) SubsOf(topic uint32) []const uint32 from s {
+	if t := &s.topics[topic]; t != nil {
+		return t.subs[:]
+	}
+	return []const uint32{}
+}
+
+// broad counts a new message of a tenant if it is among its first few.
+func (s *State) broad(topic uint32, tenant string) bool {
+	if t := &s.Tenants[tenant]; t != nil {
+		if t.Msgs >= BroadMsgs {
+			return false
+		}
+	}
+	s.breadth[topic]++
+	return true
+}
+
+// AddBreadth adds this shard's part to the breadths of the topics.
+func (s *const State) AddBreadth(to *map[uint32]int64) {
+	for id, n := range s.breadth {
+		(*to)[id] += n
+	}
+}
+
 // Pending reports whether sub still needs seq delivered (not acked and not
 // a dead letter).
 func (s *const State) Pending(sub uint32, seq uint64) bool {
@@ -350,7 +472,7 @@ func (s *const State) Pending(sub uint32, seq uint64) bool {
 	return m.Pend>>uint(ss.Cfg.Slot)&1 == 1 && (len(ss.Dead) == 0 || &ss.Dead[seq] == nil)
 }
 
-func (s *State) fail(sub uint32, seq uint64, attempts uint32, dead bool, now int64) Result {
+func (s *State) fail(sub uint32, seq uint64, attempts uint32, due int64, dead bool, now int64) Result {
 	if !s.Pending(sub, seq) {
 		return Result{}
 	}
@@ -359,7 +481,7 @@ func (s *State) fail(sub uint32, seq uint64, attempts uint32, dead bool, now int
 			delete(ss.Fails, seq)
 			ss.Dead[seq] = DeadInfo{Attempts: attempts, At: now}
 		} else {
-			ss.Fails[seq] = attempts
+			ss.Fails[seq] = Fail{N: attempts, Due: due}
 		}
 	}
 	if dead {
@@ -388,8 +510,8 @@ func (s *State) redrive(sub uint32, tenant string, limit int) Result {
 	for _, seq := range pick {
 		delete(ss.Dead, seq)
 	}
-	if len(pick) > 0 {
-		s.emit(Ev.Reload(sub))
+	for _, seq := range pick {
+		s.emit(Ev.Queued{Sub: sub, Seq: seq})
 	}
 	return Result{N: len(pick)}
 }
@@ -424,8 +546,12 @@ func (s *State) purge(sub uint32, tenant string, deadOnly bool, now int64) Resul
 		}
 		s.clear(seq, slot, now)
 	}
-	if len(pick) > 0 {
-		s.emit(Ev.Reload(sub))
+	if len(pick) > 0 && !deadOnly { // dead letters are in no queue
+		if tenant != "" {
+			s.emit(Ev.Purged{Sub: sub, Tenant: tenant})
+		} else {
+			s.emit(Ev.Reload(sub))
+		}
 	}
 	return Result{N: len(pick)}
 }
@@ -579,12 +705,23 @@ func (s *State) setConfig(move c model.Config, now int64) {
 		}
 	}
 	goneTopic := false
+	// Acked messages a topic kept for longer than it now does.
+	lowered := false
+	for i := 0; i < len(c.Topics); i++ {
+		if t := &s.topics[c.Topics[i].ID]; t != nil {
+			lowered = lowered || c.Topics[i].RetainAckedMs < t.cfg.RetainAckedMs
+		}
+	}
 	for i := 0; i < len(s.Cfg.Topics); i++ {
 		if !topics[s.Cfg.Topics[i].ID] {
 			goneTopic = true
 		}
 	}
-	if len(drop) > 0 || goneTopic {
+	keep := map[uint32]int64{}
+	for i := 0; i < len(c.Topics); i++ {
+		keep[c.Topics[i].ID] = c.Topics[i].RetainAckedMs
+	}
+	if len(drop) > 0 || goneTopic || lowered {
 		var gone Vec[uint64]
 		var seqs Vec[uint64]
 		for seq, _ := range s.Msgs {
@@ -596,7 +733,7 @@ func (s *State) setConfig(move c model.Config, now int64) {
 				m.Pend &^= drop[m.Topic]
 				free, topic, pub = m.Pend == 0, m.Topic, m.Pub
 			}
-			if !topics[topic] || (free && !s.retained(topic, pub, now)) {
+			if !topics[topic] || (free && pub+keep[topic] <= now) {
 				gone = append(gone, seq)
 			}
 		}
@@ -633,8 +770,15 @@ func (s *State) index() {
 	for i := 0; i < len(s.Cfg.Topics); i++ {
 		t := s.Cfg.Topics[i]
 		var hs Vec[holder]
+		var ids Vec[uint32]
+		horizon := int64(1) << 60
+		if t.RetainAckedMs > 0 {
+			horizon = t.RetainAckedMs
+		}
 		for j := 0; j < len(s.Cfg.Subs); j++ {
 			if s.Cfg.Subs[j].TopicID == t.ID {
+				ids.push(s.Cfg.Subs[j].ID)
+				horizon = min(horizon, s.Cfg.Subs[j].RetentionMs)
 				hs = append(hs, holder{slot: s.Cfg.Subs[j].Slot, filter: compiled(s.Cfg.Subs[j].Filter)})
 			}
 		}
@@ -643,7 +787,7 @@ func (s *State) index() {
 				hs = append(hs, holder{slot: s.Cfg.Snapshots[j].Slot, filter: compiled(s.Cfg.Snapshots[j].Filter)})
 			}
 		}
-		s.topics[t.ID] = topicState{cfg: t, holders: move hs}
+		s.topics[t.ID] = topicState{cfg: t, holders: move hs, subs: move ids, horizon: horizon}
 	}
 	for j := 0; j < len(s.Cfg.Subs); j++ {
 		c := s.Cfg.Subs[j]
@@ -656,7 +800,9 @@ func (s *State) index() {
 	}
 }
 
-// sweep looks at a stretch of messages and drops what is past retention.
+// sweep drops what is past its retention, oldest first. Messages are
+// numbered in the order they were published, so a pass ends at the first
+// one too young for any rule, and the next pass starts over.
 func (s *State) sweep(now int64) Result {
 	s.expireDedup(now)
 	for s.low < s.Next && &s.Msgs[s.low] == nil {
@@ -665,40 +811,38 @@ func (s *State) sweep(now int64) Result {
 	if s.cursor < s.low || s.cursor >= s.Next {
 		s.cursor = s.low
 	}
+	least := int64(1) << 60
+	for _, t := range s.topics {
+		least = min(least, t.horizon)
+	}
 	n := 0
 	for left := sweepBudget; left > 0 && s.cursor < s.Next; left-- {
 		seq := s.cursor
 		s.cursor++
-		mask := uint64(0)
-		free, topic, pub := false, uint32(0), int64(0)
-		if m := &s.Msgs[seq]; m != nil {
-			from := m.Pub
-			if m.Due > from {
-				from = m.Due
-			}
-			for i := 0; i < len(s.Cfg.Subs); i++ {
-				c := &s.Cfg.Subs[i]
-				if c.TopicID == m.Topic && m.Pend>>uint(c.Slot)&1 == 1 && from+c.RetentionMs <= now {
-					mask |= uint64(1) << uint(c.Slot)
-				}
-			}
-			free, topic, pub = m.Pend&^mask == 0, m.Topic, m.Pub
-		}
-		done := free && !s.retained(topic, pub, now)
-		if mask == 0 && !done {
+		m0 := &s.Msgs[seq]
+		if m0 == nil {
 			continue
 		}
-		for i := 0; i < len(s.Cfg.Subs); i++ {
-			id, slot := s.Cfg.Subs[i].ID, s.Cfg.Subs[i].Slot
-			if mask>>uint(slot)&1 == 0 {
-				continue
-			}
-			if m := &s.Msgs[seq]; m != nil {
-				if s.Cfg.Subs[i].TopicID != m.Topic {
-					continue
+		m := *m0
+		if m.Pub+least > now {
+			s.cursor = s.low
+			break
+		}
+		from := max(m.Pub, m.Due)
+		var old Vec[uint32]
+		mask := uint64(0)
+		for _, id := range s.SubsOf(m.Topic) {
+			if ss := &s.Subs[id]; ss != nil {
+				if m.Pend>>uint(ss.Cfg.Slot)&1 == 1 && from+ss.Cfg.RetentionMs <= now {
+					old.push(id)
+					mask |= uint64(1) << uint(ss.Cfg.Slot)
 				}
-				m.Pend &^= uint64(1) << uint(slot)
 			}
+		}
+		if x := &s.Msgs[seq]; x != nil {
+			x.Pend &^= mask
+		}
+		for _, id := range old {
 			if ss := &s.Subs[id]; ss != nil {
 				delete(ss.Fails, seq)
 				delete(ss.Dead, seq)
@@ -706,10 +850,11 @@ func (s *State) sweep(now int64) Result {
 			n++
 			s.emit(Ev.Acked{Sub: id, Seq: seq})
 		}
-		if done {
+		if m.Pend&^mask == 0 && !s.retained(m.Topic, m.Pub, now) {
 			s.remove(seq)
 		}
 	}
+	s.Expired += uint64(n)
 	return Result{N: n}
 }
 

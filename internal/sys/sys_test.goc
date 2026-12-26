@@ -1,0 +1,70 @@
+package sys
+
+import (
+	"os"
+	"testing"
+)
+
+func TestClock(t *testing.T) {
+	var c Clock
+	wall, mono := int64(1_000_000_000), int64(5)
+	last := c.Read(wall, mono)
+	run := func(c *Clock, wall, mono, last *int64, ms, jump int64) {
+		*wall += jump
+		for i := int64(0); i < ms; i++ {
+			*wall++
+			*mono++
+			n := c.Read(*wall, *mono)
+			if n < *last || n > *last+2 {
+				panic("the clock jumped")
+			}
+			*last = n
+		}
+	}
+	run(&c, &wall, &mono, &last, 1000, 0)
+	if last != wall {
+		t.Fatalf("%d, wall %d", last, wall)
+	}
+	// A small correction is taken in smoothly, both ways.
+	run(&c, &wall, &mono, &last, 6000, 500)
+	if last != wall {
+		t.Fatalf("still %d off", wall-last)
+	}
+	run(&c, &wall, &mono, &last, 6000, -500)
+	if last != wall {
+		t.Fatalf("still %d off", wall-last)
+	}
+	// Eight days ahead for a minute, and back: hardly noticed.
+	day := int64(86_400_000)
+	run(&c, &wall, &mono, &last, 60_000, 8*day)
+	run(&c, &wall, &mono, &last, 70_000, -8*day)
+	if last != wall {
+		t.Fatalf("still %d off", wall-last)
+	}
+	// Asleep for a day: believed after five minutes.
+	wall += day
+	for i := 0; i < 301; i++ {
+		wall += 1000
+		mono += 1000
+		last = c.Read(wall, mono)
+	}
+	if last != wall {
+		t.Fatalf("%d behind after a sleep", wall-last)
+	}
+}
+
+func TestLimits(t *testing.T) {
+	if f := FreeBytes(os.TempDir()); f < 1<<20 || f > 1<<60 {
+		t.Fatalf("free %d", f)
+	}
+	if FreeBytes("/does/not/exist") != -1 {
+		t.Fatalf("free space of nothing")
+	}
+	if n := RaiseFiles(); n < 1024 {
+		t.Fatalf("%d files", n)
+	}
+	a := MonoMs()
+	if b := MonoMs(); b < a || NowMs() < 1_700_000_000_000 {
+		t.Fatalf("clock")
+	}
+}

@@ -20,6 +20,9 @@ type Node struct {
 	HTTP     string `json:"http"`
 	Num      uint32 `json:"num"`
 	Draining bool   `json:"draining"`
+	// Inc is the node's incarnation: a random number kept with its data. A
+	// node that comes back with another one has lost what it promised.
+	Inc string `json:"-"`
 }
 
 type State struct {
@@ -28,6 +31,7 @@ type State struct {
 	Nodes   Vec[Node]
 	NextNum uint32
 	NextID  uint32
+	Moves   uint64 // changes of who the nodes are
 	// Place[s] lists the nodes that should hold shard s; the first is the
 	// preferred leader.
 	Place Vec[Vec[string]]
@@ -125,6 +129,7 @@ func Encode(c *const Cmd) Vec[byte] {
 		codec.PutStr(&b, x.ID)
 		codec.PutStr(&b, x.RPC)
 		codec.PutStr(&b, x.HTTP)
+		codec.PutStr(&b, x.Inc)
 	case Cmd.DropNode:
 		b.push(opDropNode)
 		codec.PutStr(&b, *x)
@@ -166,7 +171,8 @@ func (s *State) Apply(data []const byte) error {
 	case opAddNode:
 		id := d.Str()
 		rpc := d.Str()
-		s.addNode(id, rpc, d.Str())
+		http := d.Str()
+		err = s.addNode(id, rpc, http, d.Str())
 	case opDropNode:
 		err = s.dropNode(d.Str())
 	case opDrainNode:
@@ -336,13 +342,14 @@ func (s *State) split(tenant string, ways int) error {
 		if s.Cfg.Splits[i].Tenant == tenant {
 			// The entry stays even at 1 way: the old shards may still hold
 			// messages, which are delivered from where they are.
+			s.Cfg.Splits[i].Peak = max(max(1, ways), max(s.Cfg.Splits[i].Peak, s.Cfg.Splits[i].Ways))
 			s.Cfg.Splits[i].Ways = ways
 			s.Cfg.Version++
 			return nil
 		}
 	}
 	if ways > 1 {
-		s.Cfg.Splits = append(s.Cfg.Splits, model.Split{Tenant: tenant, Ways: ways})
+		s.Cfg.Splits = append(s.Cfg.Splits, model.Split{Tenant: tenant, Ways: ways, Peak: ways})
 		s.Cfg.Version++
 	}
 	return nil
@@ -350,17 +357,27 @@ func (s *State) split(tenant string, ways int) error {
 
 // ---- nodes and placement ----
 
-func (s *State) addNode(id, rpc, http string) {
+func (s *State) addNode(id, rpc, http, inc string) error {
+	s.Moves++
 	for i := 0; i < len(s.Nodes); i++ {
 		if s.Nodes[i].ID == id {
-			s.Nodes[i].RPC, s.Nodes[i].HTTP, s.Nodes[i].Draining = rpc, http, false
+			if s.Nodes[i].Inc != "" && s.Nodes[i].Inc != inc {
+				return fmt.Errorf("conflict: %s", Reused(id))
+			}
+			s.Nodes[i].RPC, s.Nodes[i].HTTP, s.Nodes[i].Draining, s.Nodes[i].Inc = rpc, http, false, inc
 			s.balance()
-			return
+			return nil
 		}
 	}
 	s.NextNum++
-	s.Nodes = append(s.Nodes, Node{ID: id, RPC: rpc, HTTP: http, Num: s.NextNum})
+	s.Nodes = append(s.Nodes, Node{ID: id, RPC: rpc, HTTP: http, Num: s.NextNum, Inc: inc})
 	s.balance()
+	return nil
+}
+
+// Reused says why a node is turned away.
+func Reused(id string) string {
+	return fmt.Sprintf("node %s was here with other data: a node that lost its data must join under a new id (then drain and remove %s)", id, id)
 }
 
 func (s *State) drain(id string, on bool) error {
@@ -381,6 +398,7 @@ func (s *State) dropNode(id string) error {
 				return errors.New("conflict: the last node cannot be removed")
 			}
 			_ = s.Nodes.Remove(i)
+			s.Moves++
 			s.balance()
 			return nil
 		}
@@ -513,12 +531,17 @@ func (s *State) balance() {
 
 // ---- snapshot ----
 
+// format is above any number of shards, which the first version had here.
+const format = uint64(1_000_002)
+
 func (s *const State) Snapshot() Vec[byte] {
 	var b Vec[byte]
+	codec.PutU(&b, format)
 	codec.PutU(&b, uint64(s.Shards))
 	codec.PutU(&b, uint64(s.Replica))
 	codec.PutU(&b, uint64(s.NextNum))
 	codec.PutU(&b, uint64(s.NextID))
+	codec.PutU(&b, s.Moves)
 	codec.PutU(&b, uint64(len(s.Nodes)))
 	for _, n := range s.Nodes {
 		codec.PutStr(&b, n.ID)
@@ -526,6 +549,7 @@ func (s *const State) Snapshot() Vec[byte] {
 		codec.PutStr(&b, n.HTTP)
 		codec.PutU(&b, uint64(n.Num))
 		codec.PutBool(&b, n.Draining)
+		codec.PutStr(&b, n.Inc)
 	}
 	codec.PutU(&b, uint64(len(s.Place)))
 	for i := 0; i < len(s.Place); i++ {
@@ -540,18 +564,23 @@ func (s *const State) Snapshot() Vec[byte] {
 
 func Restore(data []const byte) (State, error) {
 	d := codec.NewDec(data)
+	if v := d.U(); v != format {
+		return _, fmt.Errorf("meta: the data is of format %d, this version reads %d", v, format)
+	}
 	var s State
 	s.Shards = d.Int()
 	s.Replica = d.Int()
 	s.NextNum = uint32(d.U())
 	s.NextID = uint32(d.U())
+	s.Moves = d.U()
 	n := d.Count()
 	for i := 0; i < n && !d.Bad(); i++ {
 		id := d.Str()
 		rpc := d.Str()
 		http := d.Str()
 		num := uint32(d.U())
-		s.Nodes = append(s.Nodes, Node{ID: id, RPC: rpc, HTTP: http, Num: num, Draining: d.Bool()})
+		draining := d.Bool()
+		s.Nodes = append(s.Nodes, Node{ID: id, RPC: rpc, HTTP: http, Num: num, Draining: draining, Inc: d.Str()})
 	}
 	n = d.Count()
 	for i := 0; i < n && !d.Bad(); i++ {

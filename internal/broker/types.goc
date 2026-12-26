@@ -31,6 +31,8 @@ const (
 	RateLimited = uint8(20)
 	BadLease    = uint8(21)
 	Full        = uint8(22)
+	Crowded     = uint8(23) // one tenant or topic holds too much of what is left
+	DiskFull    = uint8(24)
 )
 
 const (

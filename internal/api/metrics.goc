@@ -7,6 +7,7 @@ import (
 
 	"github.com/qizhanchan/goc-queue/internal/broker"
 	"github.com/qizhanchan/goc-queue/internal/model"
+	"github.com/qizhanchan/goc-queue/internal/sys"
 )
 
 func one(b *strings.Builder, name, kind, help string, v uint64) {
@@ -36,6 +37,15 @@ func (a *const API) metrics(w *http.ResponseWriter) {
 	one(&b, "gq_wal_syncs_total", "counter", "fsyncs of the write-ahead logs.", c.Syncs.Get().Load())
 	one(&b, "gq_wal_bytes_total", "counter", "Bytes written to the write-ahead logs.", c.WalBytes.Get().Load())
 	one(&b, "gq_snapshots_total", "counter", "Shard snapshots written.", c.Snapshots.Get().Load())
+	one(&b, "gq_messages_aged_out_total", "counter", "Messages a subscription never acked within its retention.", c.Aged.Get().Load())
+	one(&b, "gq_read_failures_total", "counter", "Stored bodies that could not be read.", c.ReadFailed.Get().Load())
+	one(&b, "gq_leaderless_groups", "gauge", "Raft groups without a leader known here.", uint64(a.g.Sh.Leaderless()))
+	tight := uint64(0)
+	if a.g.Sh.Tight(a.g.Sh.Self) {
+		tight = 1
+	}
+	one(&b, "gq_disk_short", "gauge", "1 while the free disk space is below -min-free and publishing is refused.", tight)
+	fmt.Fprintf(&b, "# HELP gq_clock_offset_seconds Wall clock ahead of the clock in use.\n# TYPE gq_clock_offset_seconds gauge\ngq_clock_offset_seconds %g\n", float64(sys.ClockOff())/1000)
 	one(&b, "gq_waiting_pulls", "gauge", "Pulls waiting for messages.", uint64(a.g.Sh.Hub.Waiting()))
 	ws, sum := c.Waits()
 	fmt.Fprintf(&b, "# HELP gq_delivery_wait_seconds Time from publishing to the first delivery.\n# TYPE gq_delivery_wait_seconds histogram\n")
@@ -56,6 +66,12 @@ func (a *const API) metrics(w *http.ResponseWriter) {
 		}
 		if s.Shard > 0 {
 			fmt.Fprintf(&b, "gq_shard_messages{shard=\"%d\"} %d\n", s.Shard, s.Messages)
+		}
+	}
+	fmt.Fprintf(&b, "# HELP gq_replica_lag_entries Entries the replica furthest behind lacks, per group led here.\n# TYPE gq_replica_lag_entries gauge\n")
+	for _, s := range stats {
+		if s.Leader == a.g.Sh.Self {
+			fmt.Fprintf(&b, "gq_replica_lag_entries{group=\"%d\",replica=\"%s\"} %d\n", s.Shard, s.Laggard, s.Lag)
 		}
 	}
 	one(&b, "gq_groups_led", "gauge", "Raft groups this node leads.", uint64(leads))

@@ -25,12 +25,12 @@ JSON 进出。请求头 `Authorization: Bearer <令牌>`。出错时是 `{"error
 | `data` 或 `text` | base64，或直接放 UTF-8 文本；最大 10 MB |
 | `orderingKey` | 见订阅的 `ordered` |
 | `delayMs` 或 `deliverAtMs` | 延时，或指定 Unix 毫秒；最长 31 天 |
-| `priority` | `high`、`normal`（默认）、`low` |
+| `priority` | `high`、`normal`（默认）、`low`；只决定**本店**消息的先后，不影响别的店 |
 | `dedupId` | 去重，见下 |
 
 返回 `{"results":[{"id":"12-3456"}, {"id":"","error":"limit: ..."}]}`，逐条对应。全部失败时用相应的错误状态码。
 
-发布是 at-least-once：结果不确定时服务端会自己重试，没有 `dedupId` 的消息可能存两份。同一店铺同一 topic 的 `dedupId` 记 10 分钟，重复时返回第一次的 id 和 `"duplicate":true`。
+发布是 at-least-once：结果不确定时服务端会自己重试，没有 `dedupId` 的消息可能存两份。同一店铺同一 topic 的 `dedupId` 记 10 分钟（店铺拆分到多个分片时，要么都不带 `orderingKey`，要么同一 id 总带同一个；修改拆分数前后不去重），重复时返回第一次的 id 和 `"duplicate":true`。
 
 ## 订阅
 
@@ -44,9 +44,9 @@ JSON 进出。请求头 `Authorization: Bearer <令牌>`。出错时是 `{"error
 | `minBackoffMs`、`maxBackoffMs` | 1000、600000 | 每次失败翻倍 |
 | `retentionMs` | 7 天 | 未确认消息的保留期，1 分钟到 31 天；死信也算在内 |
 | `ordered` | false | 同店铺同 `orderingKey` 按序，前一条确认后才投下一条；之后不能改 |
-| `exactlyOnce` | false | 只有当前这次投递的 ack 有效；ack 成功后不再投递 |
+| `exactlyOnce` | false | 只有当前这次投递的 ack 有效；ack 成功后不再投递（回放除外）。同一个 ackId 在 60 秒内重复提交仍返回成功，应答丢失时可以放心重试。ack 之前仍可能重投，例如租约到期或切换 leader |
 | `filter` | 空 | 按属性过滤，之后不能改。如 `attributes.type = "order.paid" AND NOT attributes:test`，还有 `!=`、`hasPrefix(attributes.k, "v")`、`OR`、括号 |
-| `maxTenantInflight` | 0 | 单店铺在途上限 |
+| `maxTenantInflight` | 0 | 单店铺在途上限；推送订阅默认是 `pushConcurrency` 的四分之一，免得一个挂住的端点占满连接 |
 | `paused` | false | 暂停投递 |
 | `pushEndpoint`、`pushConcurrency` | 空、16 | 推送地址；每个节点的并发 |
 
@@ -82,6 +82,14 @@ JSON 进出。请求头 `Authorization: Bearer <令牌>`。出错时是 `{"error
 | `pushEndpoint` | 覆盖订阅的推送地址 |
 | `shards` | 把热点店铺拆到几个分片。带 `orderingKey` 的消息按它固定分片；修改的前后之间不保证顺序。`{}` 不会取消拆分，要写 `"shards":1` |
 
+## 发布被拒（429）
+
+除了店铺自己的 `publishPerSec`、`maxBacklog`，节点快满时：
+
+- 一个店铺在一个 worker 上的消息数和字节数，不能超过那里**剩余**的空间，所以灌入的店最多占一半；
+- 一个 topic（每店只算前 64 条）不能超过剩余空间的 4 倍，没人消费的 topic 不会占满；
+- 任一副本所在节点的磁盘低于 `-min-free`（默认 1 GiB）时拒绝发布，确认和投递照常。
+
 ## 推送
 
 `POST` 到端点，正文是消息原文，2xx 视为确认。请求头：`X-GQ-Message-Id`、`X-GQ-Tenant`、`X-GQ-Attempt`、`X-GQ-Attr-<属性>`；
@@ -90,5 +98,7 @@ JSON 进出。请求头 `Authorization: Bearer <令牌>`。出错时是 `{"error
 
 ## 集群和监控
 
-`GET /v1/cluster`；`POST /v1/cluster/nodes/{id}/drain|undrain` ★；`DELETE /v1/cluster/nodes/{id}` ★；
+`GET /v1/cluster`（`local` 是所问节点上的组；全部 `settled` 之后才可以停下一个节点，否则可能丢掉多数）；`POST /v1/cluster/nodes/{id}/drain|undrain` ★；`DELETE /v1/cluster/nodes/{id}` ★；
 `/healthz`、`/readyz`（不要令牌）；`/metrics`（Prometheus，要令牌；计数只含本节点领导的分片，求和得全局）。
+
+建议告警：`gq_leaderless_groups > 0`、`gq_replica_lag_entries` 持续增长、`gq_disk_short == 1`、`gq_messages_aged_out_total` 增加（有消息过期没被消费）、`gq_read_failures_total` 增加、`gq_clock_offset_seconds` 超过几秒。

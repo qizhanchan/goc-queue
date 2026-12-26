@@ -2,6 +2,7 @@ package broker
 
 import (
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -144,7 +145,8 @@ func TestSingleNodeSurvivesRestart(t *testing.T) {
 	n.Kill()
 }
 
-func port(i int) int { return 17400 + i }
+// Each process has its own, so tests can run side by side.
+func port(i int) int { return 20000 + os.Getpid()%2000*10 + i }
 
 func cluster(dir string, n, shards int) Vec[Node] {
 	var ps Vec[meta.Node]
@@ -154,6 +156,7 @@ func cluster(dir string, n, shards int) Vec[Node] {
 	var out Vec[Node]
 	for i := 1; i <= n; i++ {
 		o := options(dir, fmt.Sprintf("n%d", i), port(i), ps[:], shards)
+		o.Bootstrap = true
 		x, err := Start(&o)
 		if err != nil {
 			panic(err.Error())
@@ -307,7 +310,7 @@ type chaosLog struct {
 
 // Nodes die, come back and are cut off at random while orders are published
 // and consumed. Every confirmed message is delivered, and within an order
-// none is seen before its predecessor.
+// none is seen before its predecessor; in the end the replicas are equal.
 func TestChaos(t *testing.T) {
 	dir := t.TempDir()
 	ns0 := cluster(dir, 3, 6)
@@ -318,6 +321,14 @@ func TestChaos(t *testing.T) {
 	t.Logf("seed %d", rnd)
 	// The publisher and the consumer each talk to a node that stays up; the
 	// other two suffer. The first is cut off from one of them at times.
+	rough := func(n *const Node) {
+		// Frames get lost and snapshots take their time, all along.
+		n.Sh.Test.Get().Loss.Store(3)
+		n.Sh.Test.Get().SaveMs.Store(300)
+	}
+	for i := 0; i < 3; i++ {
+		rough(&ns0[i])
+	}
 	home := ns0.Remove(0)
 	pub, con := home.View(), home.View()
 	w := thread.Spawn(Box(move func() {
@@ -404,6 +415,7 @@ func TestChaos(t *testing.T) {
 			if err != nil {
 				t.Fatalf("restart: %v", err)
 			}
+			rough(&x)
 			ns0[i] = move x
 		} else {
 			home.Sh.Cut(id, true)
@@ -435,7 +447,8 @@ func TestChaos(t *testing.T) {
 			t.Fatalf("%d of %d confirmed messages never came; %s", missing, len(l.confirmed), l.bad)
 		}
 	})
-	home.Kill()
+	ns0 = append(ns0, move home)
+	until("the replicas agree", 20*time.Second, func() bool { return same(ns0[:]) })
 	for i := 0; i < len(ns0); i++ {
 		ns0[i].Kill()
 	}

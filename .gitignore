@@ -1,3 +1,6 @@
 /bin/
 /data/
 *.log
+goc.work
+goc.work.sum
+.goc-test-*/

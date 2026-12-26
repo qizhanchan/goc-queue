@@ -19,7 +19,9 @@ import (
 	"github.com/qizhanchan/goc-raft"
 
 	"github.com/qizhanchan/goc-queue/internal/codec"
+	"github.com/qizhanchan/goc-queue/internal/meta"
 	"github.com/qizhanchan/goc-queue/internal/store"
+	"github.com/qizhanchan/goc-queue/internal/sys"
 )
 
 // Nodes talk over one TCP connection per direction: a node only writes on
@@ -43,6 +45,8 @@ const (
 	dialLimit   = 2 * time.Second
 	redialAfter = int64(200)
 	helloSkew   = int64(120_000)
+	maxQueued   = int64(64 << 20) // for one node, before frames are dropped
+	protocol    = "gq2 "          // starts every hello
 )
 
 type RaftMsg struct {
@@ -56,7 +60,7 @@ type Event enum {
 	Raft        Vec[RaftMsg]
 	Unreachable string
 	SnapSent    struct{ Group uint64; To string; OK bool }
-	SnapSaved   struct{ Group uint64; Index uint64; Size int; Retired Vec[uint32]; OK bool }
+	SnapSaved   struct{ Group uint64; Gen uint64; Index uint64; Size int; Retired Vec[uint32]; OK bool }
 	SnapIn      struct{ Group uint64; Msg raft.Message; Dir string }
 	Drop        uint64
 	Evacuate
@@ -72,6 +76,7 @@ type pend struct {
 
 type peer struct {
 	addr string
+	size sync.Ref[atomic.Int64] // bytes queued
 	q    queue.Queue[Vec[byte]]
 }
 
@@ -80,6 +85,7 @@ type Net struct {
 	sh      Shared
 	addr    string
 	token   string
+	inc     string
 	inbox   sync.Ref[inboxes]
 	peers   sync.Mutex[map[string]peer]
 	pending sync.Mutex[map[uint64]pend]
@@ -91,7 +97,7 @@ type Net struct {
 
 type inboxes struct{ q Vec[queue.Queue[Event]] }
 
-func startNet(sh *const Shared, bind, advertise, token, tmp string, inbox sync.Ref[inboxes]) (Net, error) {
+func startNet(sh *const Shared, bind, advertise, token, inc, tmp string, inbox sync.Ref[inboxes]) (Net, error) {
 	ln, err := net.Listen("tcp", bind)
 	if err != nil {
 		return _, err
@@ -106,7 +112,7 @@ func startNet(sh *const Shared, bind, advertise, token, tmp string, inbox sync.R
 	}
 	var z atomic.Uint64
 	var no atomic.Bool
-	n := Net{sh: *sh, addr: addr, token: token, inbox: inbox, peers: sync.NewMutex[map[string]peer](map[string]peer{}),
+	n := Net{sh: *sh, addr: addr, token: token, inc: inc, inbox: inbox, peers: sync.NewMutex[map[string]peer](map[string]peer{}),
 		pending: sync.NewMutex[map[uint64]pend](map[uint64]pend{}), next: sync.NewRef(move z), stopped: sync.NewRef(move no),
 		lnStop: sync.NewMutex[?net.Stopper](sp), tmp: tmp}
 	me := n
@@ -139,12 +145,13 @@ func (n *const Net) stop() {
 
 // ---- sending ----
 
-func hello(purpose, node, addr, token string) Vec[byte] {
+func hello(purpose, node, addr, inc, token string) Vec[byte] {
 	var b Vec[byte]
-	codec.PutStr(&b, purpose)
+	codec.PutStr(&b, protocol+purpose)
 	codec.PutStr(&b, node)
 	codec.PutStr(&b, addr)
-	codec.PutI(&b, nowMs())
+	codec.PutStr(&b, inc)
+	codec.PutI(&b, sys.WallMs())
 	mac := hmac.New(sha256.New, []const byte(token))
 	_, _ = mac.Write(b[:])
 	sum := mac.Sum(Vec[byte]{})
@@ -152,22 +159,51 @@ func hello(purpose, node, addr, token string) Vec[byte] {
 	return move b
 }
 
-func checkHello(p []const byte, token string) (string, string, string, bool) {
+// checkHello returns a hello's purpose, node, address and incarnation.
+func checkHello(p []const byte, token string) (string, string, string, string, bool) {
 	d := codec.NewDec(p)
 	purpose := d.Str()
 	node := d.Str()
 	addr := d.Str()
+	inc := d.Str()
 	at := d.I()
 	end := d.Off()
 	got := d.Bytes()
-	if !d.Done() {
-		return "", "", "", false
+	if !d.Done() || !strings.HasPrefix(purpose, protocol) {
+		return "", "", "", "", false
 	}
 	mac := hmac.New(sha256.New, []const byte(token))
 	_, _ = mac.Write(p[:end])
 	sum := mac.Sum(Vec[byte]{})
-	skew := nowMs() - at
-	return purpose, node, addr, hmac.Equal(sum[:], got[:]) && skew < helloSkew && skew > -helloSkew
+	skew := sys.WallMs() - at
+	return purpose[len(protocol):], node, addr, inc, hmac.Equal(sum[:], got[:]) && skew < helloSkew && skew > -helloSkew
+}
+
+const (
+	probeFine    = byte(1)
+	probeRefused = byte(2)
+)
+
+// probe asks a node whether it would have this one: probeFine or
+// probeRefused, 0 when it does not answer.
+func probe(addr, id, self, inc, token string) byte {
+	c, err := net.DialTimeout("tcp", addr, dialLimit)
+	if err != nil {
+		return 0
+	}
+	h := hello("probe", id, self, inc, token)
+	var f Vec[byte]
+	codec.PutU32(&f, uint32(len(h)))
+	f = append(f, h[:]...)
+	if writeAll(&c, f[:]) != nil {
+		return 0
+	}
+	var one [1]byte
+	_ = c.SetReadDeadline(time.Now().Add(dialLimit))
+	if k, _ := c.Read(one[:]); k != 1 {
+		return 0
+	}
+	return one[0]
 }
 
 func frame(kind byte) Vec[byte] {
@@ -189,25 +225,34 @@ func (n *const Net) send(node string, move f Vec[byte]) bool {
 		return false
 	}
 	var q ?queue.Queue[Vec[byte]]
+	var waiting ?sync.Ref[atomic.Int64]
 	n.peers.With(func(m *map[string]peer) {
 		if p := &(*m)[node]; p != nil {
 			if p.addr == addr {
-				q = p.q
+				q, waiting = p.q, p.size
 				return
 			}
 			p.q.Close()
 		}
 		fresh := queue.New[Vec[byte]](4096)
-		(*m)[node] = peer{addr: addr, q: fresh}
-		q = fresh
+		var z atomic.Int64
+		size := sync.NewRef(move z)
+		(*m)[node] = peer{addr: addr, q: fresh, size: size}
+		q, waiting = fresh, size
 		me := *n
-		h := thread.Spawn(Box(move func() { me.sendLoop(node, addr, fresh) }))
+		h := thread.Spawn(Box(move func() { me.sendLoop(node, addr, fresh, size) }))
 		h.Detach()
 	})
-	if x := q; x != nil {
-		return x.TrySend(move f) == nil
+	x, w := q, waiting
+	if x == nil || w == nil {
+		return false
 	}
-	return false
+	n0 := int64(len(f))
+	if w.Get().Add(n0) > maxQueued+n0 || x.TrySend(move f) != nil {
+		_ = w.Get().Add(-n0)
+		return false
+	}
+	return true
 }
 
 func writeAll(c *net.Conn, b []const byte) error {
@@ -228,7 +273,7 @@ func (n *const Net) dial(addr, purpose string) (net.Conn, error) {
 	if err != nil {
 		return _, err
 	}
-	h := hello(purpose, n.sh.Self, n.addr, n.token)
+	h := hello(purpose, n.sh.Self, n.addr, n.inc, n.token)
 	var f Vec[byte]
 	codec.PutU32(&f, uint32(len(h)))
 	f = append(f, h[:]...)
@@ -238,7 +283,7 @@ func (n *const Net) dial(addr, purpose string) (net.Conn, error) {
 	return move c, nil
 }
 
-func (n *const Net) sendLoop(node, addr string, q queue.Queue[Vec[byte]]) {
+func (n *const Net) sendLoop(node, addr string, q queue.Queue[Vec[byte]], size sync.Ref[atomic.Int64]) {
 	var conn ?net.Conn
 	lastFail := int64(0)
 	for {
@@ -255,6 +300,7 @@ func (n *const Net) sendLoop(node, addr string, q queue.Queue[Vec[byte]]) {
 			var m Vec[byte] = move more
 			buf = append(buf, m[:]...)
 		}
+		_ = size.Get().Add(-int64(len(buf)))
 		if conn == nil && nowMs()-lastFail >= redialAfter {
 			c, err := n.dial(addr, "peer")
 			if err == nil {
@@ -424,9 +470,22 @@ func (n *const Net) read(c *net.Conn) {
 		if node == "" {
 			ok := false
 			addr := ""
-			purpose, node, addr, ok = checkHello(r.buf[from:from+size], n.token)
+			inc := ""
+			purpose, node, addr, inc, ok = checkHello(r.buf[from:from+size], n.token)
 			if !ok || node == "" {
-				fmt.Println("refused a connection with a bad cluster token")
+				fmt.Println("refused a connection: another cluster token or version, or a clock over two minutes off")
+				return
+			}
+			if !n.sh.known(node, inc) {
+				if purpose == "probe" {
+					_ = writeAll(c, []const byte{probeRefused})
+				} else {
+					fmt.Println("refused:", meta.Reused(node))
+				}
+				return
+			}
+			if purpose == "probe" {
+				_ = writeAll(c, []const byte{probeFine})
 				return
 			}
 			if n.sh.addr(node) == "" {
@@ -470,6 +529,9 @@ func (n *const Net) handle(node string, p []const byte) bool {
 		for i := 0; i < len(per); i++ {
 			if len(per[i]) > 0 {
 				// A full inbox drops them, as a lossy network would.
+				if loss := n.sh.Test.Get().Loss.Load(); loss > 0 && int64(n.next.Get().Add(1)*2654435761>>7%100) < loss {
+					continue
+				}
 				_ = b.q[i].TrySend(Event.Raft(mem.Take(&per[i])))
 			}
 		}
@@ -496,6 +558,7 @@ func (n *const Net) handle(node string, p []const byte) bool {
 			x.call.finish(x.i, move r)
 		}
 	case frameGossip:
+		n.sh.setTight(node, d.Bool())
 		k := d.Count()
 		for i := 0; i < k && !d.Bad(); i++ {
 			g := d.U()
@@ -554,7 +617,8 @@ func (n *const Net) sendSnapshot(move x Export) {
 		if err != nil {
 			fmt.Println("snapshot of group", e.Group, "to", e.To, "failed:", err.Error())
 		}
-		_ = me.worker(e.Group).TrySend(Event.SnapSent{Group: e.Group, To: e.To, OK: err == nil})
+		// Waits for room: were it lost, the replica would never be sent another.
+		me.worker(e.Group).Send(Event.SnapSent{Group: e.Group, To: e.To, OK: err == nil})
 	})
 	h.Detach()
 }

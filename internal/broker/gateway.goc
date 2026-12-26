@@ -156,6 +156,10 @@ func resultText(code uint8) string {
 		return "limit: the tenant publishes too fast"
 	case Full:
 		return "limit: the node stores as many messages as it may"
+	case Crowded:
+		return "limit: the backlog of this tenant or topic takes up too much of the space left"
+	case DiskFull:
+		return "limit: a node that keeps a copy is short of disk space"
 	case BadLease:
 		return "conflict: the delivery is not current"
 	}
@@ -181,6 +185,8 @@ async func (g *const Gateway) Publish(topic string, items []const NewMessage) (V
 				// A split tenant keeps each ordering key on one shard.
 				if items[i].Key != "" {
 					way = int(model.Hash(items[i].Key) % uint64(ways))
+				} else if items[i].Dedup != "" {
+					way = int(model.Hash(items[i].Dedup) % uint64(ways)) // where its first copy went
 				} else {
 					way = int(roundRobin.Add(1) % uint64(ways))
 				}
@@ -380,7 +386,7 @@ func (g *const Gateway) shardList() Vec[uint64] {
 func (g *const Gateway) tenantShards(tenant string) Vec[uint64] {
 	var out Vec[uint64]
 	g.Sh.Meta.With(func(m *meta.State) {
-		ways := m.Cfg.Ways(tenant)
+		ways := m.Cfg.Spread(tenant)
 		for w := 0; w < ways; w++ {
 			out.push(uint64(model.ShardOf(tenant, w, ways, m.Shards)) + 1)
 		}

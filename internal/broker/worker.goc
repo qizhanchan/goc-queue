@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"thread"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/qizhanchan/goc-queue/internal/meta"
 	"github.com/qizhanchan/goc-queue/internal/shard"
 	"github.com/qizhanchan/goc-queue/internal/store"
+	"github.com/qizhanchan/goc-queue/internal/sys"
 	"github.com/qizhanchan/goc-queue/internal/wal"
 )
 
@@ -43,6 +45,10 @@ const (
 	idleSaveMs    = int64(15_000)
 	trailingBytes = 4 << 20
 	metaGroup     = uint64(0)
+	// leaseMs is how long after a quorum last followed it a leader may
+	// deliver where a second leader would do harm. No other can be elected
+	// for electionTicks ticks; the rest is for clocks and rounding.
+	leaseMs = int64(electionTicks)*tickMs - 300
 	maxSegments   = 6
 )
 
@@ -70,6 +76,12 @@ type Group struct {
 	inflight  map[uint64]batch
 	snapIndex uint64 // covered by the snapshot on disk
 	snapBusy  bool
+	// gate has the number of the snapshot file's owner. A thread that writes
+	// a snapshot puts it in place only while the number is still its own:
+	// installing a received one, or leaving the group, takes it away.
+	gate  sync.Mutex[uint64]
+	gen   uint64
+	tight bool // a member's disk is nearly full
 	snapSize  int
 	savedAt   int64
 	logBytes  int
@@ -91,7 +103,9 @@ type Worker struct {
 	housed int64
 	shown  int64
 	told   map[uint64]LeaderInfo
-	stored int // messages in this worker's shards, as of the last report
+	gens   uint64
+	born   int64 // (monotonic)
+	room   Room
 	fail   bool
 	debug  bool // GQ_DEBUG: report leadership changes and slow rounds
 	syncUs int64
@@ -118,6 +132,12 @@ type Options struct {
 	// MaxMessages is how many messages each worker keeps the index of in
 	// memory before it refuses more (Start is given the node's total).
 	MaxMessages int
+	// MinFree is the disk space to keep free: below it, publishing to
+	// shards with a copy here is refused, while acks still work.
+	MinFree int64
+	// Bootstrap lets a node with an empty directory found a cluster of
+	// several (with Peers).
+	Bootstrap bool
 	// SegmentBytes and LogBytes override the file sizes (tests).
 	SegmentBytes int64
 	LogBytes     int64
@@ -191,12 +211,12 @@ func newWorker(idx int, opt *const Options, workers int, sh *const Shared, n *co
 	if err != nil {
 		return _, _, err
 	}
-	o := Options{ID: opt.ID, Dir: opt.Dir, Token: opt.Token, Replicas: opt.Replicas, SegmentBytes: opt.SegmentBytes, MaxMessages: opt.MaxMessages}
+	o := Options{ID: opt.ID, Dir: opt.Dir, Token: opt.Token, Replicas: opt.Replicas, SegmentBytes: opt.SegmentBytes, MaxMessages: opt.MaxMessages, MinFree: opt.MinFree}
 	if o.MaxMessages <= 0 {
 		o.MaxMessages = 20_000_000
 	}
 	o.MaxMessages = max(1, o.MaxMessages/workers)
-	return Worker{idx: idx, opt: move o, net: *n, sh: *sh, inbox: inbox, log: move l, debug: os.Getenv("GQ_DEBUG") != ""}, move logs, nil
+	return Worker{idx: idx, born: sys.MonoMs(), room: Room{Msgs: int64(o.MaxMessages), Bytes: -1}, opt: move o, net: *n, sh: *sh, inbox: inbox, log: move l, debug: os.Getenv("GQ_DEBUG") != ""}, move logs, nil
 }
 
 func (w *Worker) coreConfig(g uint64) raft.CoreConfig {
@@ -251,10 +271,10 @@ func (w *Worker) open(g uint64, move lg ?wal.GroupLog) error {
 		}
 		part = newPart(g, move st)
 	}
-	// Data directories an interrupted snapshot install left.
+	// What an interrupted snapshot left.
 	if ents, derr := os.ReadDir(dir); derr == nil {
 		for _, e := range ents {
-			if strings.HasPrefix(e.Name(), "data-") && e.Name() != "data-"+strconv.FormatUint(dataN, 10) {
+			if strings.HasPrefix(e.Name(), "data-") && e.Name() != "data-"+strconv.FormatUint(dataN, 10) || strings.HasSuffix(e.Name(), ".tmp") {
 				_ = os.RemoveAll(filepath.Join(dir, e.Name()))
 			}
 		}
@@ -279,7 +299,8 @@ func (w *Worker) open(g uint64, move lg ?wal.GroupLog) error {
 		cs.Hard.Term = cs.Snapshot.Term // a founding snapshot comes without a vote
 	}
 	sole := cs.Snapshot.Configuration.Voters() == 1 && cs.Snapshot.Configuration.IsVoter(raft.ServerID(w.opt.ID))
-	gr := Group{id: g, core: raft.NewCore(w.coreConfig(g), move cs), part: move part, dir: dir, dataN: dataN, snapIndex: snapIndex, snapSize: size}
+	w.gens++
+	gr := Group{id: g, gen: w.gens, gate: sync.NewMutex[uint64](w.gens), core: raft.NewCore(w.coreConfig(g), move cs), part: move part, dir: dir, dataN: dataN, snapIndex: snapIndex, snapSize: size}
 	if sole {
 		gr.core.Campaign() // nobody to wait for
 	}
@@ -290,7 +311,7 @@ func (w *Worker) open(g uint64, move lg ?wal.GroupLog) error {
 // ---- the loop ----
 
 func (w *Worker) run() {
-	w.ticked = nowMs()
+	w.ticked = sys.MonoMs()
 	for {
 		var timers = w.timersSoon()
 		first, ok := w.inbox.RecvTimeout(time.Duration(timers) * time.Millisecond)
@@ -342,7 +363,7 @@ func (w *Worker) run() {
 // timersSoon is how long the loop may sleep (ms).
 func (w *const Worker) timersSoon() int64 {
 	now := nowMs()
-	d := w.ticked + tickMs - now
+	d := w.ticked + tickMs - sys.MonoMs()
 	for _, g := range w.groups {
 		if !g.ready {
 			continue
@@ -378,18 +399,14 @@ func (w *Worker) handle(move e Event) bool {
 			w.step(m.Group, move m.Msg)
 		}
 	case Event.Unreachable:
-		for _, g := range w.ids() {
-			if gr := &w.groups[g]; gr != nil {
-				gr.core.ReportUnreachable(raft.ServerID(x))
-			}
-		}
+		w.unreachable(x)
 	case Event.SnapSent:
 		if gr := &w.groups[x.Group]; gr != nil {
 			delete(gr.exports, x.To)
 			gr.core.ReportSnapshot(raft.ServerID(x.To), x.OK)
 		}
 	case Event.SnapSaved:
-		w.saved(x.Group, x.Index, x.Size, x.Retired[:], x.OK)
+		w.saved(x.Group, x.Gen, x.Index, x.Size, x.Retired[:], x.OK)
 	case Event.SnapIn:
 		w.snapIn(x.Group, move x.Msg, x.Dir)
 	case Event.Drop:
@@ -417,6 +434,11 @@ func (w *Worker) step(g uint64, move m raft.Message) {
 	}
 	stranger := ""
 	if gr := &w.groups[g]; gr != nil {
+		if (m.Type == raft.MsgVote || m.Type == raft.MsgPreVote) && !m.Force && gr.core.Term() > 1 && sys.MonoMs()-w.born < int64(electionTicks)*tickMs {
+			// Before it stopped, this node may have told a leader that it
+			// follows, and the leader counts on that for as long.
+			return
+		}
 		if gr.leader && (m.Type == raft.MsgPreVote || m.Type == raft.MsgVote) {
 			conf, _ := gr.core.CommittedConfiguration()
 			known := false
@@ -449,16 +471,32 @@ func (w *Worker) request(g uint64, move r Req, reply Reply) {
 		w.net.answer(reply, Resp{Code: CodeNotLeader, Err: w.sh.addr(string(gr.core.Lead()))})
 		return
 	}
+	sure := false
+	switch r {
+	case Pub:
+		w.room.Tight = gr.tight
+	case Pull:
+		sure = holds(gr)
+	default:
+	}
 	if gr.part != nil {
 		p := &gr.part
 		switch x := (move r).(type) {
 		case Req.Pub:
-			p.publish(x, reply, w.stored < w.opt.MaxMessages)
+			p.publish(x, reply, &w.room)
 		case Req.Ops:
 			p.ops = append(p.ops, x.Data[:]...)
 			p.nops++
 			p.waiters = append(p.waiters, waiter{reply: reply, ops: 1})
 		case Req.Pull:
+			if ss := &p.st.Subs[x.Sub]; ss != nil {
+				if (ss.Cfg.ExactlyOnce || ss.Cfg.Ordered) && !sure {
+					// There may be another leader, and it may have settled
+					// what this one still thinks is waiting.
+					w.net.answer(reply, failed(CodeNotLeader))
+					return
+				}
+			}
 			resp := p.pull(x.Sub, x.Max, x.AckMs, x.Owner, &w.sh.Count)
 			w.net.answer(reply, move resp)
 		case Req.Settle:
@@ -491,6 +529,14 @@ func (w *Worker) request(g uint64, move r Req, reply Reply) {
 	default:
 		w.net.answer(reply, Resp{Code: CodeRefused, Err: "not a shard"})
 	}
+}
+
+// holds reports whether this node is certain to be the group's only leader.
+func holds(gr *Group) bool {
+	now := sys.MonoMs()
+	gr.core.SetClock(uint64(now))
+	at := int64(gr.core.QuorumClock())
+	return at > 0 && now-at < leaseMs
 }
 
 // propose turns the operations gathered for a shard into one entry.
@@ -635,7 +681,18 @@ func (w *Worker) mail(g uint64, m *const raft.Message) {
 	}
 	if full {
 		if f := w.out.Take(to); f != nil {
-			_ = w.net.send(to, move f)
+			if !w.net.send(to, move f) {
+				w.unreachable(to)
+			}
+		}
+	}
+}
+
+// unreachable tells the groups that what they sent to a node was lost.
+func (w *Worker) unreachable(node string) {
+	for _, g := range w.ids() {
+		if gr := &w.groups[g]; gr != nil {
+			gr.core.ReportUnreachable(raft.ServerID(node))
 		}
 	}
 }
@@ -647,7 +704,9 @@ func (w *Worker) post() {
 	}
 	for _, to := range tos {
 		if f := w.out.Take(to); f != nil {
-			_ = w.net.send(to, move f)
+			if !w.net.send(to, move f) {
+				w.unreachable(to)
+			}
 		}
 	}
 }
@@ -691,8 +750,10 @@ func (w *Worker) apply(g uint64, rd *const raft.Ready) bool {
 					fmt.Println("shard", g, ":", p.st.Err.Error())
 					return false
 				}
+				aged := mem.Replace(&p.st.Expired, 0)
 				if p.leader {
 					p.react()
+					_ = w.sh.Count.Aged.Get().Add(aged)
 				}
 			} else {
 				w.sh.Meta.With(func(m *meta.State) {
@@ -831,6 +892,8 @@ func (w *Worker) save(g uint64) {
 	data := encodeSnap(&m, gr.dataN, blob[:])
 	path := filepath.Join(gr.dir, "snap")
 	inbox := w.inbox
+	gen, gate := gr.gen, gr.gate
+	slow := w.sh.Test.Get().SaveMs.Load()
 	type job struct {
 		data Vec[byte]
 		mark store.Mark
@@ -846,17 +909,32 @@ func (w *Worker) save(g uint64) {
 		if len(j.mark.Dirty) > 0 {
 			wal.SyncDir(filepath.Dir(j.mark.Dirty[0]))
 		}
-		if ok {
-			ok = wal.WriteFileAtomic(path, j.data[:]) == nil
+		if slow > 0 {
+			time.Sleep(time.Duration(slow) * time.Millisecond)
 		}
-		inbox.Send(Event.SnapSaved{Group: g, Index: index, Size: size, Retired: move j.mark.Retired, OK: ok})
+		if ok {
+			tmp := fmt.Sprintf("%s-%d.tmp", path, gen)
+			ok = wal.WriteTemp(tmp, j.data[:]) == nil
+			gate.With(func(owner *uint64) {
+				if *owner != gen {
+					_ = os.Remove(tmp)
+				} else if ok {
+					ok = os.Rename(tmp, path) == nil
+				}
+			})
+			wal.SyncDir(filepath.Dir(path))
+		}
+		inbox.Send(Event.SnapSaved{Group: g, Gen: gen, Index: index, Size: size, Retired: move j.mark.Retired, OK: ok})
 	})
 	th.Detach()
 	_ = w.sh.Count.Snapshots.Get().Add(1)
 }
 
-func (w *Worker) saved(g, index uint64, size int, retired []const uint32, ok bool) {
+func (w *Worker) saved(g, gen, index uint64, size int, retired []const uint32, ok bool) {
 	if gr := &w.groups[g]; gr != nil {
+		if gr.gen != gen {
+			return // of a state that is gone: a snapshot was installed meanwhile
+		}
 		gr.snapBusy = false
 		if !ok {
 			fmt.Println("group", g, ": writing the snapshot failed")
@@ -864,9 +942,6 @@ func (w *Worker) saved(g, index uint64, size int, retired []const uint32, ok boo
 				gr.part.st.Store.Remark(retired)
 			}
 			return
-		}
-		if index < gr.snapIndex {
-			return // a newer one was installed meanwhile
 		}
 		gr.snapIndex = index
 		gr.snapSize = size
@@ -1004,6 +1079,10 @@ func (w *Worker) install(g uint64, move s raft.ReceivedSnapshot) bool {
 	}
 	gr := &w.groups[g] ?? panic("install")
 	gr.leader, gr.ready = false, false
+	w.gens++
+	gen := w.gens
+	gr.gen, gr.snapBusy = gen, false
+	gr.gate.With(func(owner *uint64) { *owner = gen })
 	old := gr.dataN
 	next := old + 1
 	if g == metaGroup {
@@ -1069,6 +1148,7 @@ func (w *Worker) leaveGroup(g uint64) {
 		}
 		w.log.Drop(g)
 		dir := gr.dir
+		gr.gate.With(func(owner *uint64) { *owner = 0 })
 		gr.part = nil
 		_ = os.RemoveAll(dir)
 		w.sh.stats.With(func(m *map[uint64]GroupStat) { delete(*m, g) })
@@ -1078,10 +1158,11 @@ func (w *Worker) leaveGroup(g uint64) {
 // ---- time ----
 
 func (w *Worker) tick(now int64) {
-	steps := (now - w.ticked) / tickMs
+	mono := sys.MonoMs()
+	steps := (mono - w.ticked) / tickMs
 	if steps > 3 {
 		steps = 3 // the machine slept or the disk stalled: do not elect in a burst
-		w.ticked = now
+		w.ticked = mono
 	} else {
 		w.ticked += steps * tickMs
 	}
@@ -1093,6 +1174,7 @@ func (w *Worker) tick(now int64) {
 	ids := w.ids()
 	for _, g := range ids {
 		if gr := &w.groups[g]; gr != nil {
+			gr.core.SetClock(uint64(mono))
 			for k := int64(0); k < steps; k++ {
 				gr.core.Tick()
 			}
@@ -1128,6 +1210,11 @@ func (w *Worker) keep(g uint64, now int64) {
 		limit := snapLogBytes
 		if 2*gr.snapSize > limit {
 			limit = 2 * gr.snapSize
+		}
+		conf, _ := gr.core.Configuration()
+		gr.tight = false
+		for _, m := range conf.Servers {
+			gr.tight = gr.tight || w.sh.Tight(string(m.ID))
 		}
 		due = gr.logBytes >= limit || gr.entries >= snapEntries || (gr.part == nil && gr.entries >= 64) ||
 			(gr.logBytes >= idleLogBytes && now-gr.savedAt > idleSaveMs)
@@ -1333,6 +1420,7 @@ func (w *Worker) publishNews(now int64) {
 	})
 	for _, n := range nodes {
 		f := frame(frameGossip)
+		codec.PutBool(&f, w.sh.Tight(self))
 		codec.PutU(&f, uint64(len(leads)))
 		for _, l := range leads {
 			codec.PutU(&f, l.G)
@@ -1355,12 +1443,24 @@ func (w *Worker) publishNews(now int64) {
 }
 
 func (w *Worker) report() {
-	w.stored = 0
+	w.room.Topics.Clear()
+	w.room.Msgs = int64(w.opt.MaxMessages)
 	for _, gr := range w.groups {
 		if gr.part != nil {
-			w.stored += len(gr.part.st.Msgs)
+			w.room.Msgs -= int64(len(gr.part.st.Msgs))
+			gr.part.st.AddBreadth(&w.room.Topics)
 		}
 	}
+	free := w.sh.Test.Get().Free.Load()
+	if free == 0 {
+		free = sys.FreeBytes(w.opt.Dir)
+	}
+	w.room.Bytes = -1
+	if free >= 0 {
+		w.room.Bytes = max(0, free-w.opt.MinFree)
+	}
+	w.sh.setTight(w.opt.ID, free >= 0 && free < w.opt.MinFree)
+	digests := w.sh.Test.Get().Digests.Load()
 	var out Vec[GroupStat]
 	for g, gr := range w.groups {
 		var ts Vec[SubTotals]
@@ -1372,6 +1472,31 @@ func (w *Worker) report() {
 		s := GroupStat{Shard: g, Leader: string(gr.core.Lead()), Term: gr.core.Term(), Applied: gr.core.Applied(), Voters: conf.Voters()}
 		if gr.part != nil {
 			gr.part.fill(&s)
+			if digests {
+				s.Digest = gr.part.st.Digest()
+			}
+		}
+		var want Vec[string]
+		w.sh.Meta.With(func(m *meta.State) {
+			if g == metaGroup {
+				if len(m.Nodes) > 0 {
+					want = m.Voters()
+				}
+			} else if g <= uint64(len(m.Place)) {
+				want = append(want, m.Place[int(g)-1][:]...)
+			}
+		})
+		s.Settled = len(want) == s.Voters && (g == metaGroup || len(conf.Servers) == s.Voters)
+		for _, id := range want {
+			s.Settled = s.Settled && conf.IsVoter(raft.ServerID(id))
+		}
+		if gr.ready {
+			last := gr.core.LastIndex()
+			for _, m := range conf.Servers {
+				if k := gr.core.Match(m.ID); string(m.ID) != w.opt.ID && last-k > s.Lag {
+					s.Lag, s.Laggard = last-k, string(m.ID)
+				}
+			}
 		}
 		out = append(out, s)
 	}

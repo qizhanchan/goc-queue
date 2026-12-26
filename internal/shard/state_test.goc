@@ -85,7 +85,7 @@ func TestSnapshotRestoreDeadSeek(t *testing.T) {
 	}
 	_ = do1(&s, 300, func(b *Vec[byte]) { PutAck(b, 1, seqs[:50]) })
 	_ = do1(&s, 300, func(b *Vec[byte]) { PutDead(b, 1, seqs[60], 5) })
-	_ = do1(&s, 300, func(b *Vec[byte]) { PutFail(b, 1, seqs[61], 2) })
+	_ = do1(&s, 300, func(b *Vec[byte]) { PutFail(b, 1, seqs[61], 2, 777) })
 
 	mark, merr := s.Store.Mark()
 	if merr != nil {
@@ -105,7 +105,7 @@ func TestSnapshotRestoreDeadSeek(t *testing.T) {
 		t.Fatalf("dead letters lost")
 	}
 	if ss := &r.Subs[1]; ss != nil {
-		if ss.Fails[seqs[61]] != 2 {
+		if ss.Fails[seqs[61]].N != 2 || ss.Fails[seqs[61]].Due != 777 {
 			t.Fatalf("attempts lost")
 		}
 	}
@@ -175,5 +175,78 @@ func TestCompactKeepsStragglers(t *testing.T) {
 		if rerr != nil || len(b) != 101 {
 			t.Fatalf("message %d: %v", seq, rerr)
 		}
+	}
+}
+
+// An exactly-once ack that comes twice is the same ack; another delivery's
+// is not. The memory of it survives a snapshot and ends.
+func TestAckOnce(t *testing.T) {
+	dir := t.TempDir()
+	s, err := New(dir, 0)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	c := conf(1)
+	_ = do1(&s, 0, func(b *Vec[byte]) { PutConfig(b, &c) })
+	p := pub("t", "", "x", "")
+	a := do1(&s, 1, func(b *Vec[byte]) { PutPub(b, &p) }).Seq
+	b1 := do1(&s, 1, func(b *Vec[byte]) { PutPub(b, &p) }).Seq
+	if do1(&s, 2, func(b *Vec[byte]) { PutAckOnce(b, 1, []const Token{Token{Seq: a, Term: 3, Lease: 9}}) }).N != 1 {
+		t.Fatalf("ack")
+	}
+	mark, _ := s.Store.Mark()
+	snap := s.Encode(&mark)
+	r, rerr := Restore(snap[:], dir, 0)
+	if rerr != nil {
+		t.Fatalf("%v", rerr)
+	}
+	if !r.AckedBy(1, a, 3, 9) || r.AckedBy(1, a, 3, 8) || r.AckedBy(1, b1, 3, 9) || r.Digest() != s.Digest() {
+		t.Fatalf("which delivery was acked is lost")
+	}
+	_ = do1(&r, 3+AckWindowMs, func(b *Vec[byte]) { PutAckOnce(b, 1, []const Token{Token{Seq: b1, Term: 3, Lease: 10}}) })
+	if r.AckedBy(1, a, 3, 9) || !r.AckedBy(1, b1, 3, 10) {
+		t.Fatalf("the window")
+	}
+}
+
+// A long backlog expires as fast as it ages, whatever its length, and a
+// topic that keeps acked messages for less lets them go.
+func TestSweepKeepsUp(t *testing.T) {
+	s, err := New(t.TempDir(), 0)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	c := conf(1)
+	c.Subs.Truncate(1)
+	_ = do1(&s, 0, func(b *Vec[byte]) { PutConfig(b, &c) })
+	p := pub("t", "", "x", "")
+	for i := 0; i < 200_000; i++ {
+		_ = do1(&s, int64(i/100), func(b *Vec[byte]) { PutPub(b, &p) })
+	}
+	n := 0
+	for now := int64(2000); now < 2200; now += 100 {
+		n += do1(&s, now, func(b *Vec[byte]) { PutSweep(b) }).N
+	}
+	if n != 100_000+10_100 && n != 100_000 {
+		t.Fatalf("%d expired", n)
+	}
+	for k := 0; k < 3; k++ {
+		_ = do1(&s, 2100, func(b *Vec[byte]) { PutSweep(b) })
+	}
+	if len(s.Msgs) != 200_000-110_100 || s.Expired != 110_100 {
+		t.Fatalf("%d left, %d expired", len(s.Msgs), s.Expired)
+	}
+	kept := conf(2)
+	kept.Topics[0].RetainAckedMs = 1 << 40
+	_ = do1(&s, 2100, func(b *Vec[byte]) { PutConfig(b, &kept) })
+	left := len(s.Msgs)
+	_ = do1(&s, 2100, func(b *Vec[byte]) { PutPurge(b, 1, "", false) })
+	if len(s.Msgs) != left {
+		t.Fatalf("acked messages are not kept")
+	}
+	less := conf(3)
+	_ = do1(&s, 2100, func(b *Vec[byte]) { PutConfig(b, &less) })
+	if len(s.Msgs) != 0 || len(s.Tenants) != 0 || len(s.breadth) != 0 {
+		t.Fatalf("%d messages nobody needs", len(s.Msgs))
 	}
 }

@@ -2,6 +2,7 @@ package shard
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 
@@ -13,7 +14,7 @@ import (
 // A shard snapshot is this index; the bodies stay in the segment files it
 // names (and travel as files to a replica that needs them).
 
-const snapVersion = 1
+const snapVersion = 2
 
 // Encode writes the index as of now. mark is the store's position.
 func (s *const State) Encode(mark *const store.Mark) Vec[byte] {
@@ -59,13 +60,24 @@ func (s *const State) Encode(mark *const store.Mark) Vec[byte] {
 		codec.PutU(&b, uint64(len(ss.Fails)))
 		for seq, n := range ss.Fails {
 			codec.PutU(&b, seq)
-			codec.PutU(&b, uint64(n))
+			codec.PutU(&b, uint64(n.N))
+			codec.PutI(&b, n.Due)
 		}
 		codec.PutU(&b, uint64(len(ss.Dead)))
 		for seq, x := range ss.Dead {
 			codec.PutU(&b, seq)
 			codec.PutU(&b, uint64(x.Attempts))
 			codec.PutI(&b, x.At)
+		}
+		codec.PutU(&b, uint64(len(ss.ackQ)-ss.ackQHead))
+		for i := ss.ackQHead; i < len(ss.ackQ); i++ {
+			it := ss.ackQ[i]
+			m := ss.acked[it.seq]
+			codec.PutU(&b, it.seq)
+			codec.PutI(&b, it.at)
+			codec.PutU(&b, m.term)
+			codec.PutU(&b, uint64(m.lease))
+			codec.PutI(&b, m.at)
 		}
 	}
 	codec.PutU(&b, uint64(len(s.dedupQ)-s.dedupHead))
@@ -83,8 +95,8 @@ var errSnapshot = errors.New("shard: damaged snapshot")
 // Restore opens the state a snapshot describes, over the segments in dir.
 func Restore(data []const byte, dir string, segBytes int64) (State, error) {
 	d := codec.NewDec(data)
-	if d.B() != snapVersion {
-		return _, errSnapshot
+	if v := d.B(); v != snapVersion {
+		return _, fmt.Errorf("shard: the data is of format %d, this version reads %d", v, snapVersion)
 	}
 	cur := uint32(d.U())
 	off := d.I()
@@ -129,19 +141,21 @@ func Restore(data []const byte, dir string, segBytes int64) (State, error) {
 			return _, errSnapshot
 		}
 		tenant := names[ti]
-		s.Msgs[seq] = Msg{Loc: loc, Topic: topic, Prio: prio, Pend: pend, Pub: pub, Due: due, Tenant: tenant, Key: key}
+		s.Msgs[seq] = Msg{Loc: loc, Topic: topic, Prio: prio, Broad: s.broad(topic, tenant), Pend: pend, Pub: pub, Due: due, Tenant: tenant, Key: key}
 		if t := &s.Tenants[tenant]; t != nil {
 			t.Msgs++
+			t.Bytes += int64(loc.Len)
 		}
 	}
 	n = d.Count()
 	for i := 0; i < n && !d.Bad(); i++ {
 		id := uint32(d.U())
-		fails := map[uint64]uint32{}
+		fails := map[uint64]Fail{}
 		k := d.Count()
 		for j := 0; j < k && !d.Bad(); j++ {
 			seq := d.U()
-			fails[seq] = uint32(d.U())
+			k := uint32(d.U())
+			fails[seq] = Fail{N: k, Due: d.I()}
 		}
 		dead := map[uint64]DeadInfo{}
 		k = d.Count()
@@ -150,9 +164,23 @@ func Restore(data []const byte, dir string, segBytes int64) (State, error) {
 			att := uint32(d.U())
 			dead[seq] = DeadInfo{Attempts: att, At: d.I()}
 		}
+		acked := map[uint64]ackMark{}
+		var ackQ Vec[ackItem]
+		k = d.Count()
+		for j := 0; j < k && !d.Bad(); j++ {
+			seq := d.U()
+			ackQ = append(ackQ, ackItem{seq: seq, at: d.I()})
+			term := d.U()
+			lease := uint32(d.U())
+			if m := (ackMark{term: term, lease: lease, at: d.I()}); m.at != 0 || m.term != 0 {
+				acked[seq] = m
+			}
+		}
 		if ss := &s.Subs[id]; ss != nil {
 			ss.Fails = move fails
 			ss.Dead = move dead
+			ss.acked = move acked
+			ss.ackQ = move ackQ
 		}
 	}
 	n = d.Count()
@@ -195,6 +223,13 @@ func (s *const State) Digest() uint64 {
 		if ss := &s.Subs[s.Cfg.Subs[i].ID]; ss != nil {
 			codec.PutU(&b, uint64(len(ss.Fails)))
 			codec.PutU(&b, uint64(len(ss.Dead)))
+			codec.PutU(&b, uint64(len(ss.acked)))
+			for _, seq := range seqs {
+				f := ss.Fails[seq]
+				codec.PutU(&b, uint64(f.N))
+				codec.PutI(&b, f.Due)
+				codec.PutU(&b, uint64(ss.Dead[seq].Attempts))
+			}
 		}
 	}
 	return model.Hash(string(move b))

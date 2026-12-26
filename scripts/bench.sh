@@ -13,7 +13,7 @@ done
 pids=()
 trap 'kill -9 "${pids[@]}" 2>/dev/null || true; rm -rf "$DIR"' EXIT
 for i in $(seq "$N"); do
-  bin/gqd -id "n$i" -dir "$DIR/n$i" -http "127.0.0.1:$((19080 + i))" -rpc "127.0.0.1:$((19180 + i))" -peers "${peers#,}" ${GQD_FLAGS:-} >"$DIR/n$i.log" 2>&1 &
+  bin/gqd -id "n$i" -dir "$DIR/n$i" -http "127.0.0.1:$((19080 + i))" -rpc "127.0.0.1:$((19180 + i))" -peers "${peers#,}" -bootstrap ${GQD_FLAGS:-} >"$DIR/n$i.log" 2>&1 &
   pids+=($!)
 done
 for i in $(seq "$N"); do

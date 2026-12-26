@@ -1,0 +1,64 @@
+package sys
+
+import (
+	"encoding/binary"
+)
+
+unsafe @extern("statvfs")
+func cstatvfs(path *const byte, buf *byte) int32
+
+unsafe @extern("getrlimit")
+func cgetrlimit(what int32, lim *[2]uint64) int32
+
+unsafe @extern("setrlimit")
+func csetrlimit(what int32, lim *const [2]uint64) int32
+
+unsafe @extern("uname")
+func cuname(buf *[2048]byte) int32
+
+func darwin() bool {
+	var u [2048]byte
+	return cuname(&u) == 0 && u[0] == 'D'
+}
+
+// FreeBytes is the space left for this process on dir's file system, -1
+// when it cannot be told.
+func FreeBytes(dir string) int64 {
+	var path Vec[byte]
+	path = append(path, dir...)
+	path.push(0)
+	var buf [256]byte
+	if unsafe(cstatvfs(&path[0], &buf[0])) != 0 {
+		return -1
+	}
+	unit := binary.LittleEndian.Uint64(buf[8:])
+	blocks := uint64(0)
+	if darwin() {
+		blocks = uint64(binary.LittleEndian.Uint32(buf[24:]))
+	} else {
+		blocks = binary.LittleEndian.Uint64(buf[32:])
+	}
+	return int64(unit * blocks)
+}
+
+// RaiseFiles raises the limit on open files as far as this process may and
+// returns it.
+func RaiseFiles() uint64 {
+	what := int32(7)
+	most := uint64(1 << 20)
+	if darwin() {
+		what, most = 8, 10240 // more than OPEN_MAX is refused
+	}
+	var lim [2]uint64
+	if cgetrlimit(what, &lim) != 0 {
+		return 0
+	}
+	want := min(lim[1], most)
+	if lim[0] < want {
+		up := [2]uint64{want, lim[1]}
+		if csetrlimit(what, &up) == 0 {
+			return want
+		}
+	}
+	return lim[0]
+}

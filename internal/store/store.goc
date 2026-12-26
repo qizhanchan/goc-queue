@@ -26,6 +26,9 @@ const (
 	DefaultSegmentBytes = 16 << 20
 	header              = 12 // [u32 length][u64 seq]
 	flushBytes          = 256 << 10
+	// maxOpen is how many segments stay open besides the current one: a
+	// node has many shards, and a big backlog many segments.
+	maxOpen = 2
 )
 
 var ErrMissing = errors.New("store: no such message body")
@@ -37,7 +40,7 @@ type Loc struct {
 }
 
 type seg struct {
-	f     ?os.File
+	f     ?os.File // nil: opened when it is read
 	size  int64 // bytes appended, buffered ones included
 	live  int   // messages still referenced
 	bytes int64 // their body bytes
@@ -51,6 +54,7 @@ type Store struct {
 	cur      uint32
 	buf      Vec[byte] // the tail of cur not written yet
 	retired  Vec[uint32]
+	open     Vec[uint32] // segments with a file besides cur, the last used last
 	Bytes    int64 // live body bytes
 }
 
@@ -90,25 +94,26 @@ func Open(dir string, segBytes int64, cur uint32, off int64) (Store, error) {
 			_ = os.Remove(Path(dir, n))
 			continue
 		}
-		f, err := os.OpenFile(Path(dir, n), os.O_RDWR, 0o644)
-		if err != nil {
-			return _, err
-		}
-		st, serr := f.Stat()
+		st, serr := os.Stat(Path(dir, n))
 		if serr != nil {
 			return _, serr
 		}
 		size := st.Size()
 		if n == cur {
+			f, err := os.OpenFile(Path(dir, n), os.O_RDWR, 0o644)
+			if err != nil {
+				return _, err
+			}
 			if size < off {
 				return _, fmt.Errorf("store: %s is shorter than its snapshot", Path(dir, n))
 			}
 			if terr := f.Truncate(off); terr != nil {
 				return _, terr
 			}
-			size = off
+			s.segs[n] = seg{f: move f, size: off}
+			continue
 		}
-		s.segs[n] = seg{f: move f, size: size}
+		s.segs[n] = seg{size: size}
 	}
 	if cur == 0 || &s.segs[cur] == nil {
 		if err := s.roll(); err != nil {
@@ -134,8 +139,27 @@ func (s *Store) roll() error {
 		if g.live == 0 {
 			s.retired.push(old)
 		}
+		s.used(old)
 	}
 	return nil
+}
+
+// used notes that segment n was read, and closes the one not read for the
+// longest time when too many are open.
+func (s *Store) used(n uint32) {
+	for i := 0; i < len(s.open); i++ {
+		if s.open[i] == n {
+			_ = s.open.Remove(i)
+			break
+		}
+	}
+	s.open.push(n)
+	for len(s.open) > maxOpen {
+		old := s.open.Remove(0)
+		if g := &s.segs[old]; g != nil {
+			g.f = nil
+		}
+	}
 }
 
 // Append stores the body of message seq.
@@ -202,7 +226,17 @@ func (s *Store) Read(loc Loc) (Vec[byte], error) {
 	if loc.Len == 0 {
 		return move out, nil
 	}
-	if g.f != nil {
+	if loc.Seg != s.cur {
+		if g.f == nil {
+			f, err := os.Open(Path(s.dir, loc.Seg))
+			if err != nil {
+				return _, err
+			}
+			g.f = move f
+		}
+		s.used(loc.Seg)
+	}
+	if g := &s.segs[loc.Seg]; g != nil && g.f != nil {
 		n, err := g.f.ReadAt(out[:], int64(loc.Off))
 		if n < len(out) {
 			return _, fmt.Errorf("store: read segment %d at %d: %w", loc.Seg, loc.Off, err)
@@ -356,6 +390,9 @@ func (s *Store) Remark(retired []const uint32) {
 }
 
 func (s *const Store) Segments() int { return len(s.segs) }
+
+// Open is how many files are open.
+func (s *const Store) Open() int { return len(s.open) + 1 }
 
 func (s *const Store) Dir() string { return s.dir }
 

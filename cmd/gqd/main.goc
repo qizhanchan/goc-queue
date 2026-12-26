@@ -2,7 +2,7 @@
 //
 //	gqd -dir data                                   one node, on loopback
 //	gqd -id n1 -dir d1 -http :8081 -rpc 10.0.0.1:9081 \
-//	    -peers n1=10.0.0.1:9081,n2=10.0.0.2:9081,n3=10.0.0.3:9081
+//	    -peers n1=10.0.0.1:9081,n2=10.0.0.2:9081,n3=10.0.0.3:9081 -bootstrap   (the first time only)
 //	gqd -id n4 -dir d4 -rpc 10.0.0.4:9081 -join 10.0.0.1:9081
 //
 // Secrets come only from the environment: GQ_API_TOKEN (clients),
@@ -29,9 +29,10 @@ import (
 	"github.com/qizhanchan/goc-queue/internal/api"
 	"github.com/qizhanchan/goc-queue/internal/broker"
 	"github.com/qizhanchan/goc-queue/internal/meta"
+	"github.com/qizhanchan/goc-queue/internal/sys"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 func main() {
 	if err := run(); err != nil {
@@ -59,6 +60,8 @@ type flags struct {
 	workers int
 	maxMessages int
 	walSegment int
+	minFree int
+	bootstrap bool
 	loops int
 	insecure bool
 	show bool
@@ -75,6 +78,8 @@ func parse(args []const string) (flags, error) {
 	fs.StringVar(&f.advHTTP, "advertise-http", "", "address told to clients (default: -http)")
 	fs.StringVar(&f.peers, "peers", "", "founding nodes, id=host:port,...; the same list on each (default: this node alone)")
 	fs.StringVar(&f.join, "join", "", "a node of a running cluster to join (its -rpc address)")
+	fs.BoolVar(&f.bootstrap, "bootstrap", false, "found a new cluster with -peers; only for the very first start of each node")
+	fs.IntVar(&f.minFree, "min-free", 1<<30, "bytes of disk to keep free: below, publishing is refused")
 	fs.IntVar(&f.shards, "shards", 64, "number of shards, fixed when the cluster is founded")
 	fs.IntVar(&f.replicas, "replicas", 3, "copies of each shard, fixed when the cluster is founded")
 	fs.IntVar(&f.workers, "workers", 0, "raft worker threads, fixed for a data directory (default: half the cores, at most 4)")
@@ -113,7 +118,7 @@ func run() error {
 			return errors.New("set GQ_CLUSTER_TOKEN, the same on every node, to talk to nodes beyond loopback (or pass -allow-anonymous)")
 		}
 	}
-	opt := broker.Options{ID: f.id, Dir: f.dir, Bind: f.rpc, Advertise: f.advRPC, HTTP: f.advHTTP, Token: cluster, Join: f.join, Shards: f.shards, Replicas: f.replicas, Workers: f.workers, MaxMessages: f.maxMessages, LogBytes: int64(f.walSegment)}
+	opt := broker.Options{ID: f.id, Dir: f.dir, Bind: f.rpc, Advertise: f.advRPC, HTTP: f.advHTTP, Token: cluster, Join: f.join, Shards: f.shards, Replicas: f.replicas, Workers: f.workers, MaxMessages: f.maxMessages, LogBytes: int64(f.walSegment), MinFree: int64(f.minFree), Bootstrap: f.bootstrap}
 	if opt.Advertise == "" {
 		opt.Advertise = f.rpc
 	}
@@ -130,6 +135,9 @@ func run() error {
 		}
 	} else if f.join == "" {
 		opt.Peers = append(opt.Peers, meta.Node{ID: f.id, RPC: opt.Advertise})
+	}
+	if n := sys.RaiseFiles(); n < uint64(4*f.shards+256) {
+		fmt.Println("warning: this process may open only", n, "files; raise the limit (ulimit -n)")
 	}
 	node, err := broker.Start(&opt)
 	if err != nil {
@@ -158,6 +166,17 @@ func run() error {
 		os.Exit(0)
 	}))
 	down.Detach()
+	sick := node.View()
+	watch := thread.Spawn(Box(move func() {
+		for {
+			time.Sleep(500 * time.Millisecond)
+			if why := sick.Sh.Fatal(); why != "" {
+				fmt.Println("gqd stops:", why)
+				os.Exit(1)
+			}
+		}
+	}))
+	watch.Detach()
 	pushKey := os.Getenv("GQ_PUSH_KEY")
 	back := node.View()
 	chores := thread.Spawn(Box(move func() {

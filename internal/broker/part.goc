@@ -3,6 +3,7 @@ package broker
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"mem"
 	"slices"
 	"strconv"
@@ -156,25 +157,32 @@ func (p *Part) added(seq uint64, only uint32, now int64) {
 		return
 	}
 	m := *m0
-	for i := 0; i < len(p.st.Cfg.Subs); i++ {
-		c := p.st.Cfg.Subs[i]
-		if c.TopicID != m.Topic || (only != 0 && c.ID != only) || !p.st.Pending(c.ID, seq) {
+	n := len(p.st.SubsOf(m.Topic))
+	for i := 0; i < n; i++ {
+		id := p.st.SubsOf(m.Topic)[i]
+		if (only != 0 && id != only) || !p.st.Pending(id, seq) {
 			continue
 		}
-		att := uint32(0)
-		if ss := &p.st.Subs[c.ID]; ss != nil {
+		att, due := uint32(0), m.Due
+		fresh := &p.scheds[id] == nil
+		var c model.Sub
+		if ss := &p.st.Subs[id]; ss != nil {
 			if len(ss.Fails) > 0 {
-				att = ss.Fails[seq]
+				f := ss.Fails[seq]
+				att, due = f.N, max(due, f.Due)
+			}
+			if fresh {
+				c = ss.Cfg
 			}
 		}
-		if &p.scheds[c.ID] == nil {
-			p.scheds[c.ID] = sched.New(c, p.leaseNo)
+		if fresh {
+			p.scheds[id] = sched.New(c, p.leaseNo)
 		}
 		st := &p.st
-		if s := &p.scheds[c.ID]; s != nil {
-			s.Add(now, seq, m.Tenant, m.Key, m.Prio, m.Due, int(m.Loc.Len), att, func(n string) model.Policy { return policyOf(st, n) })
+		if s := &p.scheds[id]; s != nil {
+			s.Add(now, seq, m.Tenant, m.Key, m.Prio, due, int(m.Loc.Len), att, func(n string) model.Policy { return policyOf(st, n) })
 		}
-		p.touch(c.ID)
+		p.touch(id)
 	}
 }
 
@@ -210,6 +218,15 @@ func (p *Part) react() {
 			p.done(e.Sub, e.Seq, now)
 		case shard.Ev.Died:
 			p.done(e.Sub, e.Seq, now)
+		case shard.Ev.Queued:
+			p.added(e.Seq, e.Sub, now)
+		case shard.Ev.Purged:
+			st := &p.st
+			id := e.Sub
+			if s := &p.scheds[id]; s != nil {
+				s.Drop(e.Tenant, now, func(q uint64) bool { return st.Pending(id, q) })
+			}
+			p.touch(id)
 		case shard.Ev.Reload:
 			p.rebuild(e)
 		case shard.Ev.Config:
@@ -293,13 +310,44 @@ func (p *Part) allow(tenant string, now int64) bool {
 	return true
 }
 
-func (p *Part) publish(items Vec[shard.Pub], reply Reply, room bool) {
+// Room is what is left for new messages.
+type Room struct {
+	Msgs   int64            // of the index in memory, for this worker
+	Bytes  int64            // of the disk, above the reserve; -1 unknown
+	Tight  bool             // a replica's node has eaten into its reserve
+	Topics map[uint32]int64 // their breadths, over this worker's shards
+}
+
+// refuse decides whether a message may still come in. Nobody has a fixed
+// share, but a tenant may hold no more than what is left free, so one that
+// floods is stopped at half the space. A topic's breadth may be four times
+// what is left: one whose consumers are gone fills up shop by shop, and is
+// stopped before it leaves nothing for the other topics.
+func (r *const Room) refuse(st *const shard.State, topic uint32, tenant string) uint8 {
+	if r.Tight {
+		return DiskFull
+	}
+	if r.Msgs <= 0 {
+		return Full
+	}
+	if t := &st.Tenants[tenant]; t != nil {
+		if t.Msgs >= max(r.Msgs, 64) || (r.Bytes >= 0 && t.Bytes >= max(r.Bytes, 16<<20)) {
+			return Crowded
+		}
+	}
+	if r.Topics[topic] >= max(4*r.Msgs, 256) {
+		return Crowded
+	}
+	return 0
+}
+
+func (p *Part) publish(items Vec[shard.Pub], reply Reply, room *Room) {
 	now := p.now()
 	var pre Vec[shard.Result]
 	n := 0
 	for i := 0; i < len(items); i++ {
-		if !room {
-			pre = append(pre, shard.Result{Code: Full})
+		if no := room.refuse(&p.st, items[i].Topic, items[i].Tenant); no != 0 {
+			pre = append(pre, shard.Result{Code: no})
 			continue
 		}
 		if !p.allow(items[i].Tenant, now) {
@@ -307,6 +355,14 @@ func (p *Part) publish(items Vec[shard.Pub], reply Reply, room bool) {
 			continue
 		}
 		shard.PutPub(&p.ops, &items[i])
+		room.Msgs--
+		few := true
+		if t := &p.st.Tenants[items[i].Tenant]; t != nil {
+			few = t.Msgs < shard.BroadMsgs
+		}
+		if few {
+			room.Topics[items[i].Topic]++
+		}
 		pre = append(pre, shard.Result{Code: resPending})
 		n++
 	}
@@ -349,9 +405,11 @@ func (p *Part) pull(sub uint32, max int, ackMs int64, owner uint64, counts *cons
 				}
 				body, err := st.Store.Read(loc)
 				if err != nil {
-					st.Err = err
-					out.Code, out.Err = CodeRefused, err.Error()
-					return move out
+					// Its lease runs out and it is tried again; the node and
+					// everybody else go on.
+					fmt.Println("shard", p.id, "message", k.Seq, ":", err.Error())
+					_ = counts.ReadFailed.Get().Add(1)
+					continue
 				}
 				bytes += len(body)
 				if c.PushEndpoint != "" {
@@ -380,9 +438,15 @@ func (p *Part) settle(sub uint32, kind uint8, ms int64, items []const AckItem, r
 	}
 	var pre Vec[shard.Result]
 	var seqs Vec[uint64]
+	var once Vec[shard.Token]
 	var acts Vec[sched.Action]
 	for _, it := range items {
-		ok := kind == KindAck && !strict
+		ok := kind == KindAck && (!strict || p.st.AckedBy(sub, it.Seq, it.Term, it.Lease))
+		if strict && ok {
+			// This very ack was taken already; its answer got lost.
+			pre = append(pre, shard.Result{Code: shard.OK, Seq: it.Seq})
+			continue
+		}
 		if s := &p.scheds[sub]; s != nil {
 			cur := it.Term == p.term
 			switch kind {
@@ -394,6 +458,9 @@ func (p *Part) settle(sub uint32, kind uint8, ms int64, items []const AckItem, r
 				}
 				if ok {
 					seqs.push(it.Seq)
+					if strict {
+						once = append(once, shard.Token{Seq: it.Seq, Term: it.Term, Lease: it.Lease})
+					}
 				}
 			case KindNack:
 				if cur {
@@ -416,7 +483,11 @@ func (p *Part) settle(sub uint32, kind uint8, ms int64, items []const AckItem, r
 	p.touch(sub)
 	p.record(sub, acts[:])
 	if len(seqs) > 0 {
-		shard.PutAck(&p.ops, sub, seqs[:])
+		if strict {
+			shard.PutAckOnce(&p.ops, sub, once[:])
+		} else {
+			shard.PutAck(&p.ops, sub, seqs[:])
+		}
 		p.nops++
 		p.waiters = append(p.waiters, waiter{reply: reply, ops: 1, pre: move pre, sub: sub, settled: move seqs})
 		return nil
@@ -432,7 +503,7 @@ func (p *Part) record(sub uint32, acts []const sched.Action) {
 			shard.PutDead(&p.ops, sub, a.Seq, a.Attempts)
 			settled.push(a.Seq)
 		} else {
-			shard.PutFail(&p.ops, sub, a.Seq, a.Attempts)
+			shard.PutFail(&p.ops, sub, a.Seq, a.Attempts, a.Due)
 		}
 		p.nops++
 		p.waiters = append(p.waiters, waiter{ops: 1, sub: sub, settled: move settled})

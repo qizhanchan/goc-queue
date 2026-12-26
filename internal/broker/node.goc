@@ -50,6 +50,15 @@ func Start(opt *const Options) (Node, error) {
 			workers = max(1, min(4, thread.NumCPU()/2))
 		}
 	}
+	inc, ierr := incarnation(opt.Dir)
+	if ierr != nil {
+		return _, ierr
+	}
+	if fresh {
+		if aerr := admissible(opt, inc); aerr != nil {
+			return _, aerr
+		}
+	}
 	tmp := filepath.Join(opt.Dir, "tmp")
 	if terr := clearTmp(tmp); terr != nil {
 		return _, terr
@@ -65,6 +74,9 @@ func Start(opt *const Options) (Node, error) {
 		}
 	}
 	sh := newShared(opt.ID)
+	if merr := sh.loadMembers(filepath.Join(opt.Dir, "members")); merr != nil {
+		return _, merr
+	}
 	var boxes inboxes
 	var inbox Vec[queue.Queue[Event]]
 	for i := 0; i < workers; i++ {
@@ -72,7 +84,7 @@ func Start(opt *const Options) (Node, error) {
 		boxes.q = append(boxes.q, q)
 		inbox = append(inbox, q)
 	}
-	net, nerr := startNet(&sh, opt.Bind, opt.Advertise, opt.Token, tmp, sync.NewRef(move boxes))
+	net, nerr := startNet(&sh, opt.Bind, opt.Advertise, opt.Token, inc, tmp, sync.NewRef(move boxes))
 	if nerr != nil {
 		return _, nerr
 	}
@@ -107,6 +119,50 @@ func Start(opt *const Options) (Node, error) {
 	n := Node{Sh: sh, Net: net, inbox: move inbox, threads: move threads}
 	n.announce(opt)
 	return move n, nil
+}
+
+// incarnation reads the random number that stands for this directory's data,
+// making it on the first start.
+func incarnation(dir string) (string, error) {
+	path := filepath.Join(dir, "incarnation")
+	data, err := os.ReadFile(path)
+	if err == nil {
+		return strings.TrimSpace(string(data[:])), nil
+	}
+	if !os.IsNotExist(err) {
+		return "", err
+	}
+	var b [16]byte
+	if _, rerr := rand.Read(b[:]); rerr != nil {
+		return "", rerr
+	}
+	inc := fmt.Sprintf("%x", b[:])
+	return inc, wal.WriteFileAtomic(path, []const byte(inc+"\n"))
+}
+
+// admissible decides whether an empty directory may be a member. A founding
+// node whose disk was lost has forgotten its votes and its part of what was
+// confirmed; were it to start over, it could outvote those that have not.
+func admissible(opt *const Options, inc string) error {
+	var ask Vec[string]
+	if opt.Join != "" {
+		ask = append(ask, opt.Join)
+	} else if len(opt.Peers) > 1 {
+		if !opt.Bootstrap {
+			return fmt.Errorf("%s is empty. To found a new cluster, start every node once with -bootstrap; if node %s lost its data, join under a new id instead", opt.Dir, opt.ID)
+		}
+		for _, p := range opt.Peers {
+			if p.ID != opt.ID {
+				ask = append(ask, p.RPC)
+			}
+		}
+	}
+	for _, a := range ask {
+		if probe(a, opt.ID, opt.Advertise, inc, opt.Token) == probeRefused {
+			return errors.New(meta.Reused(opt.ID))
+		}
+	}
+	return nil
 }
 
 // identify checks that the directory is this node's and returns the number
@@ -215,7 +271,7 @@ func genesis(dir string, g uint64, move c raft.Configuration, blob []const byte)
 // copy of the cluster's state shows them.
 func (n *const Node) announce(opt *const Options) {
 	sh, net := n.Sh, n.Net
-	id, http, join, dir := opt.ID, opt.HTTP, opt.Join, opt.Dir
+	id, http, join, dir, inc := opt.ID, opt.HTTP, opt.Join, opt.Dir, n.Net.inc
 	workers := len(n.inbox)
 	h := thread.Spawn(Box(move func() {
 		ask := join
@@ -225,7 +281,7 @@ func (n *const Node) announce(opt *const Options) {
 			sh.Meta.With(func(m *meta.State) {
 				known = len(m.Nodes) > 0
 				if x := m.Node(id); x != nil {
-					ok = x.RPC == net.addr && x.HTTP == http
+					ok = x.RPC == net.addr && x.HTTP == http && x.Inc == inc
 				}
 			})
 			if known && !marked {
@@ -242,7 +298,7 @@ func (n *const Node) announce(opt *const Options) {
 				time.Sleep(time.Second)
 				continue
 			}
-			cmd := meta.Cmd.AddNode(meta.Node{ID: id, RPC: net.addr, HTTP: http})
+			cmd := meta.Cmd.AddNode(meta.Node{ID: id, RPC: net.addr, HTTP: http, Inc: inc})
 			c := newCall(&rt, 1)
 			r := Req.Ops{Meta: true, Data: meta.Encode(&cmd)}
 			if known {
@@ -251,8 +307,13 @@ func (n *const Node) announce(opt *const Options) {
 				sh.setAddr("(join)", ask)
 				net.askNode("(join)", metaGroup, move r, c, 0)
 			}
-			next := waitHint(&rt, c)
+			next, refused := waitHint(&rt, c)
 			rt.Close()
+			if refused != "" {
+				sh.fail(refused)
+				fmt.Println(refused)
+				return
+			}
 			if !known {
 				if next != "" {
 					ask = next
@@ -267,9 +328,12 @@ func (n *const Node) announce(opt *const Options) {
 }
 
 // waitHint waits for one answer on a loop of its own and returns the address
-// it points to when the node asked was not the leader.
-func waitHint(rt *const exec.Rt, c Call) string {
+// it points to when the node asked was not the leader, or why the answer
+// is no.
+func waitHint(rt *const exec.Rt, c Call) (string, string) {
 	out := sync.NewMutex[string]("")
+	no := sync.NewMutex[string]("")
+	say := no
 	put := out
 	r := *rt
 	_ = rt.Block(move async func() {
@@ -278,8 +342,12 @@ func waitHint(rt *const exec.Rt, c Call) string {
 			a := rs[0].Err
 			put.With(func(s *string) { *s = a })
 		}
+		if len(rs) == 1 && rs[0].Code == CodeRefused {
+			a := rs[0].Err
+			say.With(func(s *string) { *s = a })
+		}
 	})
-	return out.Get()
+	return out.Get(), no.Get()
 }
 
 // Leads is how many groups this node leads.

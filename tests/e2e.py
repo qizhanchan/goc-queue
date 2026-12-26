@@ -3,16 +3,17 @@
 
 Starts its own nodes on loopback in a temporary directory (GQ_TMP to choose
 where). Needs bin/gqd."""
-import base64, collections, hashlib, hmac, http.client, http.server, json, os, shutil, signal, subprocess, sys, tempfile, threading, time, traceback
+import base64, collections, concurrent.futures, hashlib, hmac, http.client, http.server, json, os, shutil, signal, subprocess, sys, tempfile, threading, time, traceback
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GQD = os.path.join(ROOT, "bin", "gqd")
+BASE = 40000 + os.getpid() % 900 * 10  # each process its own ports, so tests run side by side
 TOKEN, ADMIN, PUSHKEY = "client-test", "admin-test", "push-test"
 
 
 class Node:
-    def __init__(self, tmp, i, extra=(), base=18400):
-        self.i, self.http, self.rpc = i, base + i, base + 100 + i
+    def __init__(self, tmp, i, extra=(), base=BASE):
+        self.i, self.http, self.rpc = i, base + i, base + 5 + i
         self.args = [GQD, "-id", f"n{i}", "-dir", f"{tmp}/n{i}", "-http", f"127.0.0.1:{self.http}", "-rpc", f"127.0.0.1:{self.rpc}",
                      "-workers", "2", "-loops", "2", *extra]
         self.log = open(f"{tmp}/n{i}.log", "ab")
@@ -56,7 +57,7 @@ class Node:
 
     def ok(self, method, path, body=None, token=ADMIN):
         s, r = self.call(method, path, body, token)
-        assert s == 200, (method, path, s, r)
+        assert s == 200, (method, path, s, str(r)[:300])
         return r
 
     def topic(self, t, **kw):
@@ -268,7 +269,8 @@ def exactly_once(tmp):
     r = n.ack("s", [old])
     assert r["ok"] == 0 and "not current" in r["failures"][0]["error"]
     assert n.ack("s", [new])["ok"] == 1
-    assert n.ack("s", [new])["ok"] == 0
+    assert n.ack("s", [new])["ok"] == 1, "the same ack again, as after a lost answer"
+    assert n.ack("s", [old])["ok"] == 0
     assert n.pull("s", 1, 500) == []
     n.stop()
 
@@ -436,7 +438,7 @@ def crash_with_snapshots(tmp):
     n.sub("s", "t", ackDeadlineMs=1000)
     got = [text(m).strip() for m in n.drain("s", len(confirmed - acked) + 60, 6)]
     missing, back = confirmed - acked - set(got), acked & set(got)
-    print(f"    {len(confirmed)} confirmed, {len(acked)} acked", end="")
+    print(f"    {len(confirmed)} confirmed, {len(acked)} acked")
     assert len(confirmed) > 3000 and not missing and not back, (len(missing), len(back))
     snaps = [f for f in os.listdir(f"{tmp}/n1/groups/1")]
     assert "snap" in snaps
@@ -444,10 +446,65 @@ def crash_with_snapshots(tmp):
 
 
 @test
+def one_shop_cannot_take_over(tmp):
+    """Neither by calling everything urgent nor by filling the node up."""
+    n = Node(tmp, 1, ["-shards", "8", "-max-messages", "20000"]).start().ready()
+    n.topic("t")
+    n.sub("s", "t", ackDeadlineMs=60000)
+    big = {"tenant": "greedy", "priority": "high", "text": "x"}
+    refused = 0
+    for _ in range(30):
+        code, r = n.call("POST", "/v1/topics/t/publish", {"messages": [big] * 1000}, TOKEN)
+        assert code in (200, 429), code
+        refused += sum(bool(x.get("error")) for x in r["results"])
+    assert 20000 < refused < 28000, refused
+    small = [{"tenant": f"shop-{k}", "text": "y"} for k in range(100) for _ in range(10)]
+    ids = n.pub("t", *small)
+    assert all(isinstance(x, str) for x in ids), next(x for x in ids if isinstance(x, dict))
+    got = collections.Counter()
+    for _ in range(11):
+        ms = n.pull("s", 100)
+        got.update(m["tenant"] == "greedy" for m in ms)
+        n.ack("s", ms)
+    assert got[False] >= 950, f"the others got {got[False]} of 1100 deliveries"
+    n.stop()
+
+
+@test
+def lost_disk(tmp):
+    """A node whose data is gone is told to join under a new name, and can."""
+    peers = ",".join(f"n{i}=127.0.0.1:{BASE + 5 + i}" for i in (1, 2, 3))
+    ns = [Node(tmp, i, ["-shards", "6", "-peers", peers, "-bootstrap"]).start() for i in (1, 2, 3)]
+    [n.ready() for n in ns]
+    ns[0].topic("t")
+    ns[0].sub("s", "t")
+    ids = ns[0].pub("t", *[{"tenant": f"shop-{k % 30}", "text": str(k)} for k in range(300)])
+    assert all(isinstance(x, str) for x in ids)
+    time.sleep(1)
+    ns[2].stop(signal.SIGKILL)
+    shutil.rmtree(f"{tmp}/n3")
+    ns[2].start()
+    assert ns[2].p.wait(20) == 1 and "new id" in open(ns[2].log.name).read()
+    fresh = Node(tmp, 4, ["-join", f"127.0.0.1:{BASE + 6}"]).start().ready(30)
+    fresh.ok("DELETE", "/v1/cluster/nodes/n3")
+    end = time.time() + 30
+    while True:
+        mine = [s for s in fresh.ok("GET", "/v1/cluster")["local"] if s["settled"] and s["voters"] == 3 and s["leader"]]
+        if len(mine) == 7:  # the meta group too
+            break
+        assert time.time() < end, f"{len(mine)} of 7 groups settled on the new node"
+        time.sleep(0.2)
+    ns[0].stop(signal.SIGKILL)  # what is left has to be enough
+    assert len({text(m) for m in fresh.drain("s", 300, 20)}) == 300
+    fresh.stop()
+    ns[1].stop()
+
+
+@test
 def rolling_restart(tmp):
     """Restarting each node of three in turn: no request fails for good, no message is lost."""
-    peers = ",".join(f"n{i}=127.0.0.1:{18500 + i}" for i in (1, 2, 3))
-    ns = [Node(tmp, i, ["-shards", "12", "-peers", peers]).start() for i in (1, 2, 3)]
+    peers = ",".join(f"n{i}=127.0.0.1:{BASE + 5 + i}" for i in (1, 2, 3))
+    ns = [Node(tmp, i, ["-shards", "12", "-peers", peers, "-bootstrap"]).start() for i in (1, 2, 3)]
     [n.ready() for n in ns]
     ns[0].topic("t")
     ns[1].sub("s", "t", ackDeadlineMs=2000)
@@ -496,7 +553,7 @@ def rolling_restart(tmp):
     [t.join() for t in ts]
     assert len(sent) > 300 and not set(sent) - got, (len(sent), len(set(sent) - got))
     slow.sort()
-    print(f"    {len(sent)} messages, publish p99 {slow[int(len(slow) * .99)] * 1000:.0f} ms, max {slow[-1] * 1000:.0f} ms, {len(errors)} retried calls", end="")
+    print(f"    {len(sent)} messages, publish p99 {slow[int(len(slow) * .99)] * 1000:.0f} ms, max {slow[-1] * 1000:.0f} ms, {len(errors)} retried calls")
     c = ns[0].ok("GET", "/v1/cluster")
     assert all(x["alive"] for x in c["nodes"]) and sum(x["leads"] for x in c["nodes"]) == 12
     s, m = ns[0].call("GET", "/metrics", raw=True)
@@ -507,6 +564,15 @@ def rolling_restart(tmp):
 def main():
     only = sys.argv[1:]
     bad = 0
+    if len(only) != 1:
+        # Each in a process of its own, a few at a time: they mostly wait.
+        names = [f.__name__ for f in TESTS if not only or f.__name__ in only]
+        run = lambda n: subprocess.run([sys.executable, __file__, n], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            for p in pool.map(run, names):
+                print(p.stdout, end="", flush=True)
+                bad += p.returncode != 0
+        sys.exit(1 if bad else 0)
     for f in TESTS:
         if only and f.__name__ not in only:
             continue

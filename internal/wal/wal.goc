@@ -73,6 +73,18 @@ func SyncDir(dir string) {
 // WriteFileAtomic replaces path with data, durably.
 func WriteFileAtomic(path string, data []const byte) error {
 	tmp := path + ".tmp"
+	if err := WriteTemp(tmp, data); err != nil {
+		return err
+	}
+	if rerr := os.Rename(tmp, path); rerr != nil {
+		return rerr
+	}
+	SyncDir(filepath.Dir(path))
+	return nil
+}
+
+// WriteTemp writes a file durably except for its name.
+func WriteTemp(tmp string, data []const byte) error {
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
@@ -83,14 +95,7 @@ func WriteFileAtomic(path string, data []const byte) error {
 	if serr := f.Sync(); serr != nil {
 		return serr
 	}
-	if cerr := f.Close(); cerr != nil {
-		return cerr
-	}
-	if rerr := os.Rename(tmp, path); rerr != nil {
-		return rerr
-	}
-	SyncDir(filepath.Dir(path))
-	return nil
+	return f.Close()
 }
 
 func segPath(dir string, n uint64) string {

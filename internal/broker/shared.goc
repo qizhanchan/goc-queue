@@ -1,15 +1,21 @@
 package broker
 
 import (
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/qizhanchan/goc-queue/internal/meta"
 	"github.com/qizhanchan/goc-queue/internal/model"
+	"github.com/qizhanchan/goc-queue/internal/sys"
+	"github.com/qizhanchan/goc-queue/internal/wal"
 )
 
-func nowMs() int64 { return time.Now().UnixMilli() }
+func nowMs() int64 { return sys.NowMs() }
 
 // LeaderInfo is who serves a group, as this node last heard.
 type LeaderInfo struct {
@@ -23,6 +29,7 @@ type directory struct {
 	seen    map[string]int64 // node -> when it was last heard from (ms)
 	since   map[string]int64 // node -> when it was first heard from without a gap
 	addrs   map[string]string
+	tight   map[string]bool // nodes whose disk is nearly full
 	cut     map[string]bool // nodes tests cut this one off from
 }
 
@@ -33,7 +40,8 @@ type Counters struct {
 	Acked      sync.Ref[atomic.Uint64]
 	Nacked     sync.Ref[atomic.Uint64]
 	Expired    sync.Ref[atomic.Uint64]
-	Dead       sync.Ref[atomic.Uint64]
+	Aged       sync.Ref[atomic.Uint64] // given up for their age
+	ReadFailed sync.Ref[atomic.Uint64]
 	Refused    sync.Ref[atomic.Uint64]
 	Syncs      sync.Ref[atomic.Uint64]
 	WalBytes   sync.Ref[atomic.Uint64]
@@ -83,7 +91,7 @@ func newWaits() sync.Ref[waits] {
 }
 
 func newCounters() Counters {
-	return Counters{Published: counter(), Delivered: counter(), Acked: counter(), Nacked: counter(), Expired: counter(), Dead: counter(),
+	return Counters{Published: counter(), Delivered: counter(), Acked: counter(), Nacked: counter(), Expired: counter(), Aged: counter(), ReadFailed: counter(),
 		Refused: counter(), Syncs: counter(), WalBytes: counter(), Snapshots: counter(), Pushed: counter(), PushFailed: counter(), Wait: newWaits()}
 }
 
@@ -99,6 +107,14 @@ type GroupStat struct {
 	Queued   int    `json:"queued"`
 	Inflight int    `json:"inflight"`
 	Voters   int    `json:"voters"`
+	// Settled: the members are the ones the placement asks for. Until every
+	// group is, taking down another node can cost a group its quorum.
+	Settled bool `json:"settled"`
+	// Lag is how many entries the replica furthest behind lacks (told by
+	// the leader), Laggard which one that is.
+	Lag     uint64 `json:"lag"`
+	Laggard string `json:"laggard"`
+	Digest  uint64 `json:"-"`
 }
 
 // SubTotals is one subscription on one shard, for /metrics.
@@ -141,13 +157,71 @@ type Shared struct {
 	subs  sync.Mutex[map[uint64]Vec[SubTotals]] // by shard, those led here
 	// stopping is set once the node is on its way down.
 	stopping sync.Ref[atomic.Bool]
+	fatal    sync.Mutex[string]
+	members  sync.Mutex[members]
+	Test     sync.Ref[Hooks]
+}
+
+// members are the incarnations of the cluster's nodes, also in a file: after
+// a restart a node must know whom to turn away before it can know what of
+// the meta group's log is committed.
+type members struct {
+	path string
+	as   uint64 // meta.State.Moves it is of: older states replayed do not count
+	inc  map[string]string
+}
+
+func (s *const Shared) loadMembers(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	inc := map[string]string{}
+	as := uint64(0)
+	if err == nil {
+		for _, l := range strings.Split(string(data[:]), "\n") {
+			if i, id, ok := strings.Cut(l, " "); ok && i == "#" {
+				as, _ = strconv.ParseUint(id, 10, 64)
+			} else if ok {
+				inc[id] = i
+			}
+		}
+	}
+	s.members.With(func(m *members) {
+		m.path, m.as = path, as
+		m.inc.Clear()
+		for id, i := range inc {
+			m.inc[id] = i
+		}
+	})
+	return nil
+}
+
+// known reports whether a node may take part: false for one that is a
+// member with other data than this.
+func (s *const Shared) known(node, inc string) bool {
+	ok := true
+	s.members.With(func(m *members) {
+		x := m.inc[node]
+		ok = x == "" || x == inc
+	})
+	return ok
+}
+
+// Hooks make a node misbehave, for tests. All zero in service.
+type Hooks struct {
+	SaveMs  atomic.Int64 // how long writing a snapshot takes
+	Loss    atomic.Int64 // percent of raft frames lost on arrival
+	Free    atomic.Int64 // bytes free on disk, 0 = ask the system
+	Digests atomic.Bool  // report digests of the shards
 }
 
 func newShared(self string) Shared {
 	var no atomic.Bool
+	var hooks Hooks
 	return Shared{Self: self, Meta: sync.NewMutex[meta.State](meta.State{}), Hub: newHub(), Count: newCounters(),
 		dir: sync.NewMutex[directory](directory{}), stats: sync.NewMutex[map[uint64]GroupStat](map[uint64]GroupStat{}),
-		subs: sync.NewMutex[map[uint64]Vec[SubTotals]](map[uint64]Vec[SubTotals]{}), stopping: sync.NewRef(move no)}
+		subs: sync.NewMutex[map[uint64]Vec[SubTotals]](map[uint64]Vec[SubTotals]{}), stopping: sync.NewRef(move no), fatal: sync.NewMutex[string](""), members: sync.NewMutex[members](members{}), Test: sync.NewRef(move hooks)}
 }
 
 func (s *const Shared) Leader(group uint64) LeaderInfo {
@@ -233,6 +307,43 @@ func (s *const Shared) isCut(node string) bool {
 	return c
 }
 
+func (s *const Shared) setTight(node string, on bool) {
+	s.dir.With(func(d *directory) {
+		if on {
+			d.tight[node] = true
+		} else if len(d.tight) > 0 {
+			delete(d.tight, node)
+		}
+	})
+}
+
+// Tight reports whether a node's disk is nearly full.
+func (s *const Shared) Tight(node string) bool {
+	t := false
+	s.dir.With(func(d *directory) { t = len(d.tight) > 0 && d.tight[node] })
+	return t
+}
+
+// fail records why this node cannot go on; whoever runs it has to look.
+func (s *const Shared) fail(why string) { s.fatal.With(func(x *string) { *x = why }) }
+
+// Fatal is why the node must stop, "" when it need not.
+func (s *const Shared) Fatal() string { return s.fatal.Get() }
+
+// Leaderless is how many groups have no leader this node knows of.
+func (s *const Shared) Leaderless() int {
+	n := s.Shards()
+	k := 0
+	s.dir.With(func(d *directory) {
+		for g := uint64(0); g <= uint64(n); g++ {
+			if d.leaders[g].Node == "" {
+				k++
+			}
+		}
+	})
+	return k
+}
+
 func (s *const Shared) setAddr(node, addr string) {
 	s.dir.With(func(d *directory) { d.addrs[node] = addr })
 }
@@ -240,12 +351,39 @@ func (s *const Shared) setAddr(node, addr string) {
 // learn copies the nodes' addresses out of the meta state.
 func (s *const Shared) learn() {
 	var ns Vec[meta.Node]
-	s.Meta.With(func(m *meta.State) { ns = append(ns, m.Nodes[:]...) })
+	moves := uint64(0)
+	s.Meta.With(func(m *meta.State) {
+		ns = append(ns, m.Nodes[:]...)
+		moves = m.Moves
+	})
 	for _, n := range ns {
 		if n.ID != s.Self {
 			s.setAddr(n.ID, n.RPC)
 		}
 	}
+	s.members.With(func(m *members) {
+		if moves <= m.as {
+			return
+		}
+		now := map[string]string{}
+		for _, n := range ns {
+			if n.Inc != "" {
+				now[n.ID] = n.Inc
+			}
+		}
+		{
+			var text strings.Builder
+			text.WriteString("# " + strconv.FormatUint(moves, 10) + "\n")
+			for id, i := range now {
+				text.WriteString(i + " " + id + "\n")
+			}
+			if err := wal.WriteFileAtomic(m.path, []const byte(text.String())); err != nil {
+				fmt.Println("members:", err.Error())
+				return // tried again with the next change
+			}
+			m.inc, m.as = move now, moves
+		}
+	})
 }
 
 func (s *const Shared) Shards() int {

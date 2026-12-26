@@ -79,6 +79,8 @@ type Snapshot struct {
 type Split struct {
 	Tenant string `json:"tenant"`
 	Ways   int    `json:"ways"`
+	// Peak is the most ways it ever had: messages may still be there.
+	Peak int `json:"peak"`
 }
 
 // Config is everything the shards need to know, versioned. The meta group
@@ -190,6 +192,7 @@ func PutConfig(b *Vec[byte], c *const Config) {
 	for i := 0; i < len(c.Splits); i++ {
 		codec.PutStr(b, c.Splits[i].Tenant)
 		codec.PutU(b, uint64(c.Splits[i].Ways))
+		codec.PutU(b, uint64(c.Splits[i].Peak))
 	}
 }
 
@@ -240,7 +243,8 @@ func GetConfig(d *codec.Dec) Config {
 	n = d.Count()
 	for i := 0; i < n && !d.Bad(); i++ {
 		t := d.Str()
-		c.Splits = append(c.Splits, Split{Tenant: t, Ways: d.Int()})
+		ways := d.Int()
+		c.Splits = append(c.Splits, Split{Tenant: t, Ways: ways, Peak: d.Int()})
 	}
 	return move c
 }
@@ -277,6 +281,16 @@ func (c *const Config) Ways(tenant string) int {
 	for i := 0; i < len(c.Splits); i++ {
 		if c.Splits[i].Tenant == tenant && c.Splits[i].Ways > 1 {
 			return c.Splits[i].Ways
+		}
+	}
+	return 1
+}
+
+// Spread is how many shards a tenant's messages may be on.
+func (c *const Config) Spread(tenant string) int {
+	for i := 0; i < len(c.Splits); i++ {
+		if c.Splits[i].Tenant == tenant {
+			return max(1, max(c.Splits[i].Ways, c.Splits[i].Peak))
 		}
 	}
 	return 1

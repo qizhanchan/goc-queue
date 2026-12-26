@@ -1,0 +1,488 @@
+package broker
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"exec"
+
+	"github.com/qizhanchan/goc-queue/internal/meta"
+	"github.com/qizhanchan/goc-queue/internal/model"
+	"github.com/qizhanchan/goc-queue/internal/shard"
+)
+
+// What goes wrong around a node: disks lost, slow or full, leaders cut
+// off, shops that take what they can.
+
+func again(dir, id string, p, shards int) (Node, error) {
+	var none Vec[meta.Node]
+	o := options(dir, id, p, none[:], shards)
+	return Start(&o)
+}
+
+func until(what string, limit time.Duration, f func() bool) {
+	end := time.Now().Add(limit)
+	for !f() {
+		if time.Now().After(end) {
+			panic("never: " + what)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// same reports whether the nodes' replicas agree entry for entry.
+func same(ns []const Node) bool {
+	for i := 0; i < len(ns); i++ {
+		ns[i].Sh.Test.Get().Digests.Store(true)
+	}
+	type mark struct{ Applied, Digest uint64 }
+	seen := map[uint64]mark{}
+	for i := 0; i < len(ns); i++ {
+		for _, s := range ns[i].Sh.Stats() {
+			if s.Shard == 0 {
+				continue
+			}
+			m := mark{Applied: s.Applied, Digest: s.Digest}
+			if s.Digest == 0 || (&seen[s.Shard] != nil && seen[s.Shard] != m) {
+				return false
+			}
+			seen[s.Shard] = m
+		}
+	}
+	return len(seen) > 0
+}
+
+// A follower whose own snapshot is still being written when the leader sends
+// it a newer one keeps the newer one, and can start from it.
+func TestSnapshotRace(t *testing.T) {
+	dir := t.TempDir()
+	ns := cluster(dir, 3, 2)
+	on(&ns[0], async func(g *const Gateway) {
+		await must(g, setup(false))
+		_ = await publish(g, 0, 500, 10)
+	})
+	// Of a node that leads nothing, so nobody waits for an election.
+	k := 2
+	id := ns[k].Sh.Self
+	ns[k].Sh.Test.Get().SaveMs.Store(4000)
+	big := strings.Repeat("x", 2000)
+	flood := async func(g *const Gateway, rounds int) {
+		for r := 0; r < rounds; r++ {
+			var v Vec[NewMessage]
+			for i := 0; i < 500; i++ {
+				v = append(v, msg(fmt.Sprintf("shop-%d", i%50), "", big))
+			}
+			_, _ = await g.Publish("orders", v[:])
+		}
+	}
+	on(&ns[0], async func(g *const Gateway) { await flood(g, 25) }) // enough for it to save
+	until("a save", 10*time.Second, func() bool { return ns[k].Sh.Count.Snapshots.Get().Load() > 1 })
+	for i := 0; i < 2; i++ {
+		ns[i].Sh.Cut(id, true)
+		ns[k].Sh.Cut(ns[i].Sh.Self, true)
+	}
+	on(&ns[0], async func(g *const Gateway) { await flood(g, 60) }) // the log it lacks is let go
+	for i := 0; i < 2; i++ {
+		ns[i].Sh.Cut(id, false)
+		ns[k].Sh.Cut(ns[i].Sh.Self, false)
+	}
+	time.Sleep(5 * time.Second) // the old save ends after the install
+	until("the replicas agree", 20*time.Second, func() bool { return same(ns[:]) })
+	gone := ns.Remove(k)
+	gone.Kill()
+	back, err := again(dir, id, port(3), 2)
+	if err != nil {
+		t.Fatalf("the node does not start: %v", err)
+	}
+	ns = append(ns, move back)
+	until("the replicas agree after the restart", 20*time.Second, func() bool { return same(ns[:]) })
+	for i := 0; i < len(ns); i++ {
+		ns[i].Kill()
+	}
+}
+
+// A node that lost its disk may not come back under its old name.
+func TestLostDisk(t *testing.T) {
+	dir := t.TempDir()
+	ns := cluster(dir, 3, 4)
+	on(&ns[0], async func(g *const Gateway) { await must(g, setup(false)) })
+	until("everybody is known", 10*time.Second, func() bool {
+		n := 0
+		for i := 0; i < 3; i++ {
+			ns[i].Sh.Meta.With(func(m *meta.State) {
+				for _, x := range m.Nodes {
+					if x.Inc != "" {
+						n++
+					}
+				}
+			})
+		}
+		return n == 9
+	})
+	n3 := ns.Remove(2)
+	n3.Kill()
+	sent := tally{}
+	on(&ns[0], async func(g *const Gateway) { sent.n = await publish(g, 0, 400, 50) })
+	if sent.n != 400 {
+		t.Fatalf("published %d", sent.n)
+	}
+	n2 := ns.Remove(1)
+	n2.Kill()
+	_ = os.RemoveAll(dir + "/n2")
+	var ps Vec[meta.Node]
+	for i := 1; i <= 3; i++ {
+		ps = append(ps, meta.Node{ID: fmt.Sprintf("n%d", i), RPC: fmt.Sprintf("127.0.0.1:%d", port(i))})
+	}
+	fresh := func(boot bool) (Node, error) {
+		o := options(dir, "n2", port(2), ps[:], 4)
+		o.Bootstrap = boot
+		return Start(&o)
+	}
+	if _, err := fresh(false); err == nil || !strings.Contains(err.Error(), "-bootstrap") {
+		t.Fatalf("an empty directory was taken for a member's: %v", err)
+	}
+	// Even told to found a cluster, while somebody remembers it.
+	if _, err := fresh(true); err == nil || !strings.Contains(err.Error(), "new id") {
+		t.Fatalf("a node without its data was let in: %v", err)
+	}
+	// And with nobody there to ask at first, it gets no votes later.
+	n1 := ns.Remove(0)
+	n1.Kill()
+	liar, err := fresh(true)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	back, berr := again(dir, "n3", port(3), 4)
+	if berr != nil {
+		t.Fatalf("%v", berr)
+	}
+	time.Sleep(5 * time.Second)
+	if back.Sh.Leader(1).Node != "" || back.Leads() != 0 || liar.Sh.Leader(1).Node != "" {
+		t.Fatalf("a node without its data helped elect %q", back.Sh.Leader(1).Node)
+	}
+	liar.Kill()
+	first, ferr := again(dir, "n1", port(1), 4)
+	if ferr != nil {
+		t.Fatalf("%v", ferr)
+	}
+	seen := map[string]int{}
+	on(&first, async func(g *const Gateway) { await drain(g, subID(g, "s"), &seen, 400, 20*time.Second) })
+	if len(seen) != 400 {
+		t.Fatalf("%d of 400 confirmed messages are left", len(seen))
+	}
+	first.Kill()
+	back.Kill()
+}
+
+// A leader that is cut off delivers nothing of an exactly-once subscription
+// any more once another may have been elected.
+func TestCutOffLeader(t *testing.T) {
+	dir := t.TempDir()
+	ns := cluster(dir, 3, 1)
+	on(&ns[0], async func(g *const Gateway) {
+		await must(g, setup(false))
+		c := meta.Cmd.PutSub(model.Sub{Name: "once", Topic: "orders", AckDeadlineMs: 300, MinBackoffMs: 1, MaxBackoffMs: 1, RetentionMs: 1 << 40, ExactlyOnce: true})
+		if err := await g.Admin(&c); err != nil {
+			panic(err.Error())
+		}
+		_ = await publish(g, 0, 100, 10)
+	})
+	until("a leader", 10*time.Second, func() bool { return ns[0].Sh.Leader(1).Node != "" })
+	at := 0
+	for i := 0; i < 3; i++ {
+		if ns[i].Sh.Self == ns[0].Sh.Leader(1).Node {
+			at = i
+		}
+	}
+	old := ns.Remove(at)
+	type acked struct {
+		ids  map[string]bool
+		late int
+		repeat string
+	}
+	log := acked{}
+	ask := async func(g *const Gateway, sub uint32) Vec[Delivery] {
+		// Past the hub, which would know better: the leader itself.
+		c := newCall(&g.rt, 1)
+		if n := g.net.worker(1).TrySend(Event.Req{Group: 1, Req: Req.Pull{Sub: sub, Max: 5, AckMs: 100}, Reply: Reply.Call{C: c, I: 0}}); n != nil {
+			return Vec[Delivery]{}
+		}
+		rs := await c.wait(g.rt, time.Second)
+		if rs[0].Code != CodeOK {
+			return Vec[Delivery]{}
+		}
+		r := rs.Remove(0)
+		return move r.Msgs
+	}
+	on(&old, async func(g *const Gateway) {
+		if len(await ask(g, subID(g, "once"))) == 0 {
+			t.Fatalf("the leader delivers nothing")
+		}
+	})
+	for i := 0; i < 2; i++ {
+		ns[i].Sh.Cut(old.Sh.Self, true)
+		old.Sh.Cut(ns[i].Sh.Self, true)
+	}
+	until("another leader", 10*time.Second, func() bool { l := ns[0].Sh.Leader(1).Node; return l != "" && l != old.Sh.Self })
+	on(&ns[0], async func(g *const Gateway) {
+		sub := subID(g, "once")
+		for k := 0; k < 40 && len(log.ids) < 100; k++ {
+			ps := await g.Pull(sub, 100, 300, 5000, 0, Vec[uint64]{})
+			var ids Vec[string]
+			for i := 0; i < len(ps); i++ {
+				ids = append(ids, AckID(ps[i].Shard, &ps[i].D))
+			}
+			if len(ids) == 0 {
+				continue
+			}
+			res := await g.Settle(sub, KindAck, 0, ids[:])
+			for i := 0; i < len(res); i++ {
+				if res[i] == "" {
+					_, data, _ := shard.DecodeBody(ps[i].D.Body[:])
+					log.ids[string(data[:])] = true
+				}
+			}
+			// The same ack once more, as after a lost answer.
+			twice := await g.Settle(sub, KindAck, 0, ids[:])
+			for i := 0; i < len(twice); i++ {
+				if twice[i] != "" {
+					log.repeat = twice[i]
+				}
+			}
+		}
+	})
+	if len(log.ids) != 100 || log.repeat != "" {
+		t.Fatalf("%d of 100 acked; repeated acks: %q", len(log.ids), log.repeat)
+	}
+	rt := old.View()
+	stale := tally{}
+	{
+		r, rerr := exec.New()
+		if rerr != nil {
+			t.Fatalf("%v", rerr)
+		}
+		g := rt.Gateway(r)
+		_ = r.Block(async func() {
+			sub := subID(&g, "once")
+			for k := 0; k < 10; k++ {
+				ds := await ask(&g, sub)
+				stale.n += len(ds)
+				await g.rt.Sleep(20 * time.Millisecond)
+			}
+		})
+		r.Close()
+	}
+	if stale.n != 0 {
+		t.Fatalf("the old leader delivered %d acked messages", stale.n)
+	}
+	old.Kill()
+	for i := 0; i < 2; i++ {
+		ns[i].Kill()
+	}
+}
+
+// A shop that floods, or a topic nobody consumes, does not close the door
+// on the others.
+func TestCrowding(t *testing.T) {
+	dir := t.TempDir()
+	ps := Vec[meta.Node]{meta.Node{ID: "n1", RPC: "127.0.0.1:0"}}
+	o := options(dir, "n1", 0, ps[:], 4)
+	o.MaxMessages = 40_000 // 20,000 for each worker
+	n, err := Start(&o)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	on(&n, async func(g *const Gateway) {
+		await must(g, setup(false))
+		dead := Vec[meta.Cmd]{meta.Cmd.PutTopic(model.Topic{Name: "nobody"}), meta.Cmd.PutSub(model.Sub{Name: "gone", Topic: "nobody", RetentionMs: 1 << 40, AckDeadlineMs: 1000, MinBackoffMs: 1, MaxBackoffMs: 1})}
+		await must(g, move dead)
+		flood := async func(topic string, tenants int) (int, string) {
+			took, why := 0, ""
+			for r := 0; r < 80; r++ {
+				var v Vec[NewMessage]
+				for i := 0; i < 1000; i++ {
+					v = append(v, msg(fmt.Sprintf("big-%d", i%tenants), "", "x"))
+				}
+				res, perr := await g.Publish(topic, v[:])
+				if perr != nil {
+					return took, perr.Error()
+				}
+				for i := 0; i < len(res); i++ {
+					if res[i].Error == "" {
+						took++
+					} else {
+						why = res[i].Error
+					}
+				}
+			}
+			return took, why
+		}
+		small := async func() int {
+			var v Vec[NewMessage]
+			for i := 0; i < 200; i++ {
+				v = append(v, msg(fmt.Sprintf("small-%d", i), "", "x"))
+			}
+			res, _ := await g.Publish("orders", v[:])
+			ok := 0
+			for i := 0; i < len(res); i++ {
+				if res[i].Error == "" {
+					ok++
+				}
+			}
+			return ok
+		}
+		one, why := await flood("orders", 1)
+		if one < 8000 || one > 12000 || !strings.HasPrefix(why, "limit") {
+			t.Fatalf("one shop got %d of 20000 in: %q", one, why)
+		}
+		if k := await small(); k != 200 {
+			t.Fatalf("%d of 200 other shops can publish", k)
+		}
+		many, _ := await flood("nobody", 1000)
+		if k := await small(); k != 200 || many < 10000 {
+			t.Fatalf("beside a topic nobody consumes (%d in), %d of 200 shops can publish", many, k)
+		}
+	})
+	n.Kill()
+}
+
+// Short of disk, a cluster refuses new messages and goes on delivering.
+func TestDiskShort(t *testing.T) {
+	dir := t.TempDir()
+	ns := cluster(dir, 3, 4)
+	seen := map[string]int{}
+	on(&ns[0], async func(g *const Gateway) {
+		await must(g, setup(false))
+		_ = await publish(g, 0, 400, 20)
+	})
+	victim := ns.Remove(1)
+	victim.Kill()
+	var none Vec[meta.Node]
+	o := options(dir, "n2", port(2), none[:], 4)
+	o.MinFree = 1 << 30
+	back, err := Start(&o)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	back.Sh.Test.Get().Free.Store(1 << 20)
+	until("the leaders hear of it", 15*time.Second, func() bool { return ns[0].Sh.Tight("n2") && ns[1].Sh.Tight("n2") && back.Sh.Ready() })
+	time.Sleep(time.Second)
+	on(&ns[0], async func(g *const Gateway) {
+		r, perr := await g.Publish("orders", []const NewMessage{msg("a", "", "late")})
+		if perr != nil || !strings.Contains(r[0].Error, "disk") {
+			t.Fatalf("accepted on a full disk")
+		}
+		await drain(g, subID(g, "s"), &seen, 400, 20*time.Second)
+	})
+	if len(seen) != 400 {
+		t.Fatalf("delivered %d of 400", len(seen))
+	}
+	back.Sh.Test.Get().Free.Store(1 << 40)
+	until("there is room again", 5*time.Second, func() bool { return !ns[0].Sh.Tight("n2") && !ns[1].Sh.Tight("n2") })
+	time.Sleep(time.Second)
+	on(&ns[0], async func(g *const Gateway) {
+		if await publish(g, 1000, 10, 10) != 10 {
+			t.Fatalf("still refused")
+		}
+	})
+	back.Kill()
+	for i := 0; i < len(ns); i++ {
+		ns[i].Kill()
+	}
+}
+
+// Purging or redriving one shop leaves the other shops' deliveries valid,
+// and a failed message's backoff survives a change of leader.
+func TestPurgeOneShop(t *testing.T) {
+	dir := t.TempDir()
+	{
+		n := one(dir, 0, 1)
+		on(&n, async func(g *const Gateway) {
+			await must(g, setup(false))
+			c := meta.Cmd.PutSub(model.Sub{Name: "once", Topic: "orders", AckDeadlineMs: 60000, MinBackoffMs: 60000, MaxBackoffMs: 60000, RetentionMs: 1 << 40, ExactlyOnce: true, MaxAttempts: 2})
+			if err := await g.Admin(&c); err != nil {
+				panic(err.Error())
+			}
+			_ = await publish(g, 0, 40, 20)
+			sub := subID(g, "once")
+			ps := await g.Pull(sub, 20, 1000, 0, 0, Vec[uint64]{})
+			var ids Vec[string]
+			var mine Vec[bool]
+			for i := 0; i < len(ps); i++ {
+				ids = append(ids, AckID(ps[i].Shard, &ps[i].D))
+				mine.push(ps[i].D.Tenant != "shop-3")
+			}
+			if len(ids) != 20 {
+				t.Fatalf("pulled %d", len(ids))
+			}
+			k, perr := await g.Purge(sub, "shop-3", false)
+			if perr != nil || k != 2 {
+				t.Fatalf("purged %d, %v", k, perr)
+			}
+			want := 18
+			for i := 0; i < len(mine); i++ {
+				if !mine[i] {
+					want++
+				}
+			}
+			if more := await g.Pull(sub, 100, 0, 0, 0, Vec[uint64]{}); len(more) != want {
+				t.Fatalf("%d delivered after the purge, %d were waiting", len(more), want)
+			}
+			res := await g.Settle(sub, KindAck, 0, ids[:])
+			for i := 0; i < len(res); i++ {
+				if mine[i] != (res[i] == "") {
+					t.Fatalf("ack of %s after the purge: %q", ps[i].D.Tenant, res[i])
+				}
+			}
+			// On "s": one message fails and is not due for a while.
+			q := await g.Pull(subID(g, "s"), 1, 1000, 0, 0, Vec[uint64]{})
+			_ = await g.Settle(subID(g, "s"), KindNack, 8000, []const string{AckID(q[0].Shard, &q[0].D)})
+			await g.rt.Sleep(200 * time.Millisecond)
+		})
+		n.Kill()
+	}
+	n := one(dir, 0, 1)
+	seen := map[string]int{}
+	on(&n, async func(g *const Gateway) { await drain(g, subID(g, "s"), &seen, 40, 2*time.Second) })
+	if len(seen) != 39 {
+		t.Fatalf("%d delivered at once, one of 40 is backing off", len(seen))
+	}
+	n.Kill()
+}
+
+// A shop on several shards still has one memory for its dedup ids, and what
+// it left on shards it no longer uses can be found.
+func TestSplitDedup(t *testing.T) {
+	n := one(t.TempDir(), 0, 8)
+	on(&n, async func(g *const Gateway) {
+		await must(g, setup(false))
+		c := meta.Cmd.Split(model.Split{Tenant: "hot", Ways: 4})
+		if err := await g.Admin(&c); err != nil {
+			panic(err.Error())
+		}
+		ids := map[string]bool{}
+		for i := 0; i < 8; i++ {
+			m := msg("hot", "", "x")
+			m.Dedup = "same"
+			r, _ := await g.Publish("orders", []const NewMessage{move m})
+			ids[r[0].ID] = true
+		}
+		if len(ids) != 1 {
+			t.Fatalf("one dedup id was stored %d times", len(ids))
+		}
+		for i := 0; i < 40; i++ {
+			_, _ = await g.Publish("orders", []const NewMessage{msg("hot", "", "x")})
+		}
+		back := meta.Cmd.Split(model.Split{Tenant: "hot", Ways: 1})
+		if err := await g.Admin(&back); err != nil {
+			panic(err.Error())
+		}
+		if k, perr := await g.Purge(subID(g, "s"), "hot", false); perr != nil || k != 41 {
+			t.Fatalf("purged %d of 41, %v", k, perr)
+		}
+	})
+	n.Kill()
+}

@@ -1,0 +1,88 @@
+// Package sys is what goc-queue needs of the machine: a clock that does not
+// jump, free disk space and the limit on open files.
+package sys
+
+import (
+	"sync"
+	"time"
+)
+
+const (
+	// farMs: a wall clock this far ahead has jumped, not drifted.
+	farMs = int64(60_000)
+	// believeMs is how long it must stay there to be believed.
+	believeMs = int64(300_000)
+)
+
+// Clock is wall time that never goes back and does not jump. It runs on the
+// monotonic clock and leans towards the wall clock by at most a tenth, so a
+// clock set wrong for a moment expires no leases and no messages. Ahead by
+// over a minute for five minutes on end, the wall clock is believed after
+// all: the machine was asleep.
+type Clock struct {
+	now     int64
+	mono    int64
+	started bool
+	credit  int64 // time run that has not been used for leaning yet
+	far     bool
+	farAt   int64
+}
+
+// Read takes readings of both clocks (ms) and returns the time.
+func (c *Clock) Read(wall, mono int64) int64 {
+	if !c.started {
+		c.started, c.now, c.mono = true, wall, mono
+		return c.now
+	}
+	ran := mono - c.mono
+	if ran < 0 {
+		ran = 0
+	} else {
+		c.mono = mono
+	}
+	c.now += ran
+	c.credit += ran
+	off := wall - c.now
+	if off > farMs {
+		if !c.far {
+			c.far, c.farAt = true, c.mono
+		}
+		if c.mono-c.farAt >= believeMs {
+			c.now, c.far, c.credit = wall, false, 0
+			return c.now
+		}
+	} else {
+		c.far = false
+	}
+	most := c.credit / 10
+	switch {
+	case off > most:
+		c.now += most
+		c.credit -= most * 10
+	case off < -most:
+		c.now -= most
+		c.credit -= most * 10
+	default:
+		c.now += off
+		c.credit = 0
+	}
+	return c.now
+}
+
+var start = time.Now()
+var clock = sync.NewMutex[Clock](Clock{})
+
+// MonoMs is a clock that never jumps; its zero means nothing.
+func MonoMs() int64 { return time.Since(start).Milliseconds() + 1 }
+
+func WallMs() int64 { return time.Now().UnixMilli() }
+
+// NowMs is this process's Clock.
+func NowMs() int64 {
+	out := int64(0)
+	clock.With(func(c *Clock) { out = c.Read(WallMs(), MonoMs()) })
+	return out
+}
+
+// ClockOff is how far the wall clock is ahead of NowMs (ms).
+func ClockOff() int64 { return WallMs() - NowMs() }

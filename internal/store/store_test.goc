@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"os"
 	"testing"
 )
 
@@ -61,5 +62,42 @@ func TestAppendReadReopen(t *testing.T) {
 	}
 	if b, rerr := s.Read(locs[99]); rerr != nil || string(b[:]) != "message-99" {
 		t.Fatalf("%v", rerr)
+	}
+}
+
+// A backlog of a thousand segments does not take a thousand open files.
+func TestFewOpenFiles(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir, 100, 0, 0)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	var locs Vec[Loc]
+	for i := 0; i < 1000; i++ {
+		l, aerr := s.Append(uint64(i), []const byte(fmt.Sprintf("%090d", i)))
+		if aerr != nil {
+			t.Fatalf("%v", aerr)
+		}
+		locs = append(locs, l)
+	}
+	files := func() int {
+		n := 0
+		if ents, derr := os.ReadDir("/dev/fd"); derr == nil {
+			n = len(ents)
+		}
+		return n
+	}
+	if n := files(); n > 60 {
+		t.Fatalf("%d open files", n)
+	}
+	for k := 0; k < 2000; k++ {
+		i := k * 7919 % 1000
+		b, rerr := s.Read(locs[i])
+		if rerr != nil || string(b[:]) != fmt.Sprintf("%090d", i) {
+			t.Fatalf("read %d: %v", i, rerr)
+		}
+	}
+	if n := files(); s.Segments() < 1000 || s.Open() > 3 || n > 60 {
+		t.Fatalf("%d segments, %d open, %d files", s.Segments(), s.Open(), n)
 	}
 }

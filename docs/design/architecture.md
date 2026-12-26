@@ -1,101 +1,104 @@
-# 架构
+# Architecture
 
-## 总览
+> **Language**: English | [中文](architecture.zh.md)
+
+## Overview
 
 ```
-HTTP 事件循环（每线程一个 Gateway，只路由，无状态）
-   │ 按 hash(店铺) 分到分片；本机走内存队列，别的节点走一条 TCP 连接
+HTTP event loops (one Gateway per thread: routes requests, keeps no state)
+   │ hash(tenant) gives the shard; a queue in memory to this node's
+   │ workers, one TCP connection to each other node
    ▼
-worker 线程（每节点最多 4 个），各自独占一批 raft 组
-   ├─ raft.Core      每组一个，纯状态机（github.com/qizhanchan/goc-raft）
-   ├─ shard.State    复制的状态：消息索引、每订阅的确认位、死信、去重
-   ├─ sched.Sched    只在 leader 上：公平调度、租约、定时器
-   └─ wal.WAL        本 worker 所有组共用一份日志
+worker threads (up to 4 per node), each the only owner of some raft groups
+   ├─ raft.Core      one per group, a pure state machine (github.com/qizhanchan/goc-raft)
+   ├─ shard.State    replicated: message index, acks per subscription, dead letters, dedup ids
+   ├─ sched.Sched    on the leader only: fair scheduling, leases, timers
+   └─ wal.WAL        one log for all groups of the worker
 ```
 
-| 包 | 职责 |
+| Package | |
 |---|---|
-| `internal/sched` | 公平调度。纯内存，时钟由参数传入 |
-| `internal/shard` | 分片状态机。确定性：不读时钟和随机数 |
-| `internal/store` | 消息体的段文件 |
-| `internal/wal` | worker 共享的日志 |
-| `internal/meta` | 元数据组：节点、分片放置、topic/订阅配置 |
-| `internal/broker` | worker、节点间网络、hub、网关、推送 |
+| `internal/sched` | Fair scheduling. In memory only; the time is an argument |
+| `internal/shard` | A shard's state machine. Deterministic: reads no clock and no random numbers |
+| `internal/store` | Segment files with the message bodies |
+| `internal/wal` | The log a worker's groups share |
+| `internal/meta` | The meta group: nodes, placement of shards, topics and subscriptions |
+| `internal/broker` | Workers, connections between nodes, hub, gateway, push |
 | `internal/api` | HTTP |
+| `internal/sys` | Clock, free disk space, limit of open files |
 
-## worker 的一轮
+## A worker's round
 
-取空收件箱 → 每组把这一轮的操作拼成一条 raft 条目 → 所有组一起写日志、**一次 fsync** → 发消息 → 应用已提交的条目 → 通知各节点的 hub 有什么可投 → 应答客户端。
+Empty the inbox → each group makes one raft entry of the round's operations → write all groups' entries to the log with **one fsync** → send messages → apply what was committed → tell the hubs of all nodes what can be delivered → answer clients.
 
-worker 独占自己的数据，没有锁。发消息在 fsync 之后，这是 raft 要求的。单节点就是一票的 raft 组，没有另一套代码。
+A worker owns its data alone, so there are no locks. Messages are sent after the fsync, as raft requires. A single node is a raft group with one vote; there is no other code for it.
 
-## 微型队列
+## Micro queues
 
-消息只存一份，索引项里有一个 64 位掩码，每位是一个订阅（或快照）还没确认。所以一个 topic 最多 64 个订阅加快照。
-确认清一位，全清就删除消息。店铺没有消息、也没有设置时，不留任何记录。
+A message is stored once. Its index entry has a 64-bit mask with a bit for each subscription (or snapshot) that has not acknowledged it, so a topic has at most 64 of both together. An ack clears a bit; with none left, the message is deleted. A tenant without messages and settings leaves no record.
 
-## 公平
+## Fairness
 
-分片内，每个订阅一个 `Sched`，一个环，环上只有当前能投的店铺：
+In a shard, each subscription has a `Sched` with one ring. Only tenants that can be served now are on it:
 
-1. 加权差额轮询，代价为 512 + 字节数（封顶 16 KB）。
-2. 刚变为活跃的店铺先服务一次；每连续 8 个新店铺后轮到老店铺一次，所以新店不断涌入时老店也在前进。
-3. 在途超过自己份额 1.5 倍的店铺，在别人等待时让位。这让公平按“占用消费者的时间”算，而不只是条数；独占时不受限。
-4. 暂停、到上限、超速的店铺移出环，不耗 CPU。
-5. 优先级只在店铺内部起作用，按 16:4:1 的额度。优先级由发布者填写，不能让它换来别人的份额；要给某个店更多，用权重。
+1. Weighted deficit round robin; a delivery costs 512 plus its size in bytes, at most 16 KB.
+2. A tenant that just became active is served first, once. After every 8 of those the waiting ones get a turn, so they move on even when new ones keep coming.
+3. A tenant with over 1.5 times its share of the deliveries in flight steps back while others wait. This shares out the consumers' *time*, not just the number of messages. A tenant on its own is not limited.
+4. Tenants that are paused, at their limit or over their rate are off the ring and cost no CPU.
+5. Priorities work within a tenant only, 16:4:1. Publishers choose them, so they must not buy a share of the others' deliveries. To give a tenant more, use its weight.
 
-分片间，`Hub` 按各分片等待中店铺的权重和做步进调度（stride）。否则，只有一个大店的分片会和有一千个小店的分片拿到同样多。
+Between shards, the `Hub` does stride scheduling by the total weight of the tenants waiting in each. Otherwise a shard with one big tenant would get as much as one with a thousand small ones.
 
-入口也要公平：积压空间没有固定配额，但一个店铺占用的不能超过剩余的（动态阈值），见 `part.goc` 的 `Room`。
+Publishing has to be fair too. There is no fixed quota for backlogs, but a tenant may not hold more than what is left (a dynamic threshold), see `Room` in `part.goc`.
 
-## 复制什么
+## What is replicated
 
-| 走 raft | 只在 leader 内存 |
+| Through raft | In the leader's memory only |
 |---|---|
-| 消息、确认、失败次数和下次投递时间、死信、去重、店铺设置、配置 | 租约、调度状态、限速令牌 |
+| Messages, acks, failures and when to retry, dead letters, dedup ids, tenants' settings, configuration | Leases, scheduler state, rate limit tokens |
 
-leader 切换后，新 leader 从复制状态重建调度器，在途消息会重投（at-least-once）。ackId 带任期和租约号，`exactlyOnce` 订阅据此拒绝过期的 ack，并记住 60 秒内是哪次投递被确认的，重复的 ack 返回同样的结果。
+A new leader rebuilds the schedulers from the replicated state and delivers again what was in flight (at-least-once). An ackId contains the term and the lease number, by which `exactlyOnce` subscriptions refuse acks that are no longer current. For 60 seconds they remember which delivery was acknowledged, so a repeated ack gets the same answer.
 
-被隔离的旧 leader 不知道自己已被取代。所以 `exactlyOnce` 和 `ordered` 订阅投递前要确认：最近 700 毫秒内有多数副本还在跟随它（`raft.QuorumClock`）。副本跟随一个 leader 后至少 1 秒不投别人；重启的节点忘了自己跟随过谁，所以前 1 秒不投票。
+A leader that was cut off does not know that it has been replaced. Before delivering for `exactlyOnce` and `ordered` subscriptions, it therefore checks that a majority followed it within the last 700 ms (`raft.QuorumClock`). A replica that follows a leader votes for nobody else for at least 1 second. One that restarts has forgotten whom it followed, so it does not vote in its first second.
 
-配置由元数据组决定，但通过**每个分片自己的日志**生效，所以同一分片的副本在同一条目切换配置。管理接口等所有分片都生效才返回。
+The meta group decides the configuration, but each shard takes it over through **its own log**, so its replicas switch at the same entry. An admin request returns once every shard has done so.
 
-## 持久化与恢复
+## Durability and recovery
 
-- 发布成功 = 多数副本已 fsync 日志。
-- 快照由后台线程写。组里有一个“门闩”记着谁有权替换 `snap` 文件；安装收到的快照会换掉门闩，仍在写的旧快照就此作废。
-- 消息体在应用时写入段文件，不 fsync；每个分片只常开 3 个段文件。分片快照先 fsync 段文件，再原子写索引，之后才允许删日志。
-- 恢复：读快照，把段文件截到快照记录的位置，重放日志。
-- 段内消息全部确认后删文件；只剩少量存活时搬到新段。被删的文件要等下一次快照落盘，因为上一个快照可能还引用它。
-- 落后太多的副本用快照追赶：索引加段文件（硬链接，不拷贝），走单独的连接。
+- A publish has succeeded when a majority has its log entry fsynced.
+- Bodies are written to segment files when the entry is applied, without an fsync. A shard's snapshot first fsyncs the segments, then replaces the index atomically; only then may the log be deleted. A shard keeps 3 segment files open.
+- Snapshots are written by a background thread. A gate in each group says who may replace the `snap` file. Installing a snapshot from the leader changes the gate, which voids an older one still being written.
+- To recover: read the snapshot, cut the segments to the length it recorded, replay the log.
+- A segment is deleted when all its messages are acknowledged; the last few of one are moved to a new segment. The file goes only after the next snapshot is on disk, since the previous one may still refer to it.
+- A replica too far behind gets a snapshot: the index and the segment files (hard links, no copy), on a connection of its own.
 
-macOS 上 goc 的 `File.Sync` 是普通 `fsync`，不强制磁盘写缓存落盘，断电时可能丢；Linux 上没有这个问题。
+On macOS, goc's `File.Sync` is a plain `fsync`, which does not flush the drive's write cache; a power failure can lose data. Linux does not have this problem.
 
-## 成员变更
+## Membership
 
-节点加入、排空、移除时，元数据组重算放置（移动最少）。每个分片的 leader 自己一步步靠拢：加为学习者 → 追上后转为投票者 → 移除多余副本 → 把领导权交给首选副本。没有集中的控制器。
+When a node joins, drains or leaves, the meta group computes a new placement with as few moves as possible. The leader of each shard gets there on its own, step by step: add a learner, make it a voter once it has caught up, remove surplus replicas, hand leadership to the preferred one. There is no central controller.
 
-丢了数据的节点**不能用原来的 id 重新加入**（会忘记投过的票，可能和另一个落后的节点组成多数，丢掉已确认的消息），代码会拦住：
+A node that lost its data **cannot return under its old id**. It has forgotten its votes, and with another node that is behind it could form a majority without the confirmed messages. This is enforced:
 
-- 每个数据目录有一个随机的 `incarnation`，登记在元数据组里，各节点另存一份在 `members` 文件；连接时核对，不符就拒绝。
-- 空目录加多个 `-peers` 时，没有 `-bootstrap` 不启动；有的话先问其他节点认不认识这个 id。
+- Each data directory has a random `incarnation`, registered in the meta group and kept by every node in its `members` file. It is checked on each connection.
+- A node with an empty directory and several `-peers` does not start without `-bootstrap`. With it, it first asks the other nodes whether they know its id.
 
-拦不住的情况：带着 `-bootstrap` 重启，而且多数节点同时丢了数据、剩下的又联系不上。
+Not caught: a majority of the nodes lose their data at once, are restarted with `-bootstrap`, and cannot reach the rest.
 
-## 时钟
+## Clock
 
-用单调时钟推进，向系统时间靠拢，最快每秒纠正 0.1 秒（`internal/sys`）。系统时间突然跳到未来时，要持续 5 分钟才采信，所以短暂的错误时间不会让消息过期。raft 的节拍只用单调时钟。
+Time runs on the monotonic clock and leans towards the system's by at most 0.1 s per second (`internal/sys`). When the system clock jumps ahead, it is believed only after 5 minutes, so a wrong time for a moment expires no messages. Raft ticks use the monotonic clock alone.
 
-## 已知限制
+## Known limitations
 
-- 索引全在内存，每条积压约 600–900 字节；超过 `-max-messages`（默认每节点 2000 万）拒绝发布。
-- 配置每变一次，整份写进每个分片的日志，约 100 毫秒；一次建几百个订阅要几十秒。
-- 一个订阅长期不消费，会让它所在 topic 的消息一直留着，直到保留期或触发上限。
-- 磁盘真正写满（越过预留空间）时进程仍会退出。
-- 数据格式和节点协议有版本号，但只认当前版本，没有做跨版本滚动升级。
-- `ordered` 的每个 orderingKey 同时只有一条在途，吞吐受往返时间限制。
-- 一个店铺默认在一个分片上，吞吐受单个 worker 限制；用 `shards` 拆分。
-- 分片数和副本数建集群时定死。
-- 店铺策略按分片保存，没有“列出所有设置过的店铺”的接口。
-- 没有 TLS、没有 gRPC、不兼容 Google 客户端。
-- 按消息数和在途数记账，没有按实际处理耗时记账。
+- The whole index is in memory, about 600 to 900 bytes per message waiting. Beyond `-max-messages` (20 million per node by default) publishes are refused.
+- Every change of the configuration writes all of it to each shard's log and takes about 100 ms. Creating hundreds of subscriptions takes tens of seconds.
+- A subscription nobody consumes keeps its topic's messages until their retention ends or a limit is reached.
+- When the disk is really full, past the reserve, the process exits.
+- The data format and the protocol between nodes have version numbers, but only the current ones are understood. There are no rolling upgrades across versions.
+- An `orderingKey` of an `ordered` subscription has one message in flight, so its throughput is bound by the round trip.
+- A tenant is on one shard by default, so one worker bounds its throughput; `shards` splits it.
+- The numbers of shards and replicas are fixed when the cluster is founded.
+- Tenants' settings are kept by the shards; there is no request that lists every tenant that has any.
+- No TLS, no gRPC, not compatible with Google's clients.
+- Fairness counts messages, bytes and deliveries in flight, not the time each one really took.

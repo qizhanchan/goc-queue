@@ -3,7 +3,7 @@
 # their time is spent waiting. scripts/broker-tests.sh [name regexp]
 set -u
 cd "$(dirname "$0")/.."
-GOC=${GOC:-../goc/bin/goc}
+. scripts/goc.sh
 OUT=$(mktemp -d)
 trap 'rm -rf "$OUT"' EXIT
 names=$(grep -ho '^func Test[A-Za-z]*' internal/broker/*_test.goc | cut -c6- | grep -E "${1:-.}")

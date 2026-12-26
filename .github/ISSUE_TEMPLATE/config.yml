@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security / 安全漏洞
+    url: https://github.com/qizhanchan/goc-queue/security/advisories/new
+    about: Report vulnerabilities in private / 请私下报告漏洞

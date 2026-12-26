@@ -1,104 +1,119 @@
-# HTTP 接口
+# HTTP API
 
-JSON 进出。请求头 `Authorization: Bearer <令牌>`。出错时是 `{"error":"类别: 说明"}`：
-`not found` 404、`conflict` 409、`invalid` 400、`limit` 429、`unavailable` 503（可重试，带 `Retry-After`）、未授权 401。
+> **Language**: English | [中文](api.zh.md)
 
-标 ★ 的要管理令牌。
+JSON in, JSON out, with the header `Authorization: Bearer <token>`. An error is `{"error":"kind: explanation"}`:
 
-## topic
+| Kind | Status | |
+|---|---|---|
+| (no valid token) | 401 | |
+| `invalid` | 400 | |
+| `not found` | 404 | |
+| `conflict` | 409 | |
+| `limit` | 429 | see [Refused publishes](#refused-publishes-429) |
+| `unavailable` | 503 | try again; has `Retry-After` |
 
-| 操作 | 说明 |
+★ marks what needs the admin token.
+
+## Topics
+
+| Request | |
 |---|---|
-| `GET /v1/topics` | 列表 |
-| `PUT /v1/topics/{t}` ★ | 创建或修改：`{"retainAckedMs": 0}`，已确认的消息再保留多久，供回放 |
-| `DELETE /v1/topics/{t}` ★ | 还有订阅时拒绝 |
-| `POST /v1/topics/{t}/publish` | 发布，一次最多 1000 条 |
+| `GET /v1/topics` | List |
+| `PUT /v1/topics/{t}` ★ | Create or change: `{"retainAckedMs": 0}` keeps acknowledged messages for that long, for a later seek |
+| `DELETE /v1/topics/{t}` ★ | Refused while it has subscriptions |
+| `POST /v1/topics/{t}/publish` | Publish up to 1000 messages |
 
 ```json
 {"messages": [{"tenant": "shop-1", "data": "aGk=", "orderingKey": "order-9", "attributes": {"type": "order.paid"},
                "delayMs": 1800000, "priority": "high", "dedupId": "order-9-paid"}]}
 ```
 
-| 字段 | 说明 |
+| Field | |
 |---|---|
-| `tenant` | 店铺：公平和限额的单位；不填为 `default` |
-| `data` 或 `text` | base64，或直接放 UTF-8 文本；最大 10 MB |
-| `orderingKey` | 见订阅的 `ordered` |
-| `delayMs` 或 `deliverAtMs` | 延时，或指定 Unix 毫秒；最长 31 天 |
-| `priority` | `high`、`normal`（默认）、`low`；只决定**本店**消息的先后，不影响别的店 |
-| `dedupId` | 去重，见下 |
+| `tenant` | The shop: the unit of fairness and limits; `default` when left out |
+| `data` or `text` | Base64, or UTF-8 text as it is; at most 10 MB |
+| `orderingKey` | See `ordered` of subscriptions |
+| `delayMs` or `deliverAtMs` | A delay, or a time in Unix milliseconds; at most 31 days |
+| `priority` | `high`, `normal` (default) or `low`. It orders **this tenant's** messages and does not affect the others |
+| `dedupId` | Deduplication, see below |
 
-返回 `{"results":[{"id":"12-3456"}, {"id":"","error":"limit: ..."}]}`，逐条对应。全部失败时用相应的错误状态码。
+The answer has a result per message: `{"results":[{"id":"12-3456"}, {"id":"","error":"limit: ..."}]}`. When all of them failed, the status says so too.
 
-发布是 at-least-once：结果不确定时服务端会自己重试，没有 `dedupId` 的消息可能存两份。同一店铺同一 topic 的 `dedupId` 记 10 分钟（店铺拆分到多个分片时，要么都不带 `orderingKey`，要么同一 id 总带同一个；修改拆分数前后不去重），重复时返回第一次的 id 和 `"duplicate":true`。
+Publishing is at-least-once: the server retries when the outcome is unknown, so a message without a `dedupId` can be stored twice. A `dedupId` is remembered for 10 minutes per tenant and topic; a repeat gets the first message's id and `"duplicate":true`. For a tenant split over several shards, use the same `orderingKey` (or none) with the same `dedupId`; ids are not matched across a change of the split.
 
-## 订阅
+## Subscriptions
 
-`PUT /v1/subscriptions/{s}` ★ 创建或修改（修改时没写的字段不变）：
+`PUT /v1/subscriptions/{s}` ★ creates or changes one. When changing, fields left out stay as they are.
 
-| 字段 | 默认 | 说明 |
+| Field | Default | |
 |---|---|---|
-| `topic` | 必填 | 之后不能改 |
-| `ackDeadlineMs` | 30000 | 100 ms 到 1 小时 |
-| `maxAttempts` | 0 | 失败这么多次后进死信；0 一直重试 |
-| `minBackoffMs`、`maxBackoffMs` | 1000、600000 | 每次失败翻倍 |
-| `retentionMs` | 7 天 | 未确认消息的保留期，1 分钟到 31 天；死信也算在内 |
-| `ordered` | false | 同店铺同 `orderingKey` 按序，前一条确认后才投下一条；之后不能改 |
-| `exactlyOnce` | false | 只有当前这次投递的 ack 有效；ack 成功后不再投递（回放除外）。同一个 ackId 在 60 秒内重复提交仍返回成功，应答丢失时可以放心重试。ack 之前仍可能重投，例如租约到期或切换 leader |
-| `filter` | 空 | 按属性过滤，之后不能改。如 `attributes.type = "order.paid" AND NOT attributes:test`，还有 `!=`、`hasPrefix(attributes.k, "v")`、`OR`、括号 |
-| `maxTenantInflight` | 0 | 单店铺在途上限；推送订阅默认是 `pushConcurrency` 的四分之一，免得一个挂住的端点占满连接 |
-| `paused` | false | 暂停投递 |
-| `pushEndpoint`、`pushConcurrency` | 空、16 | 推送地址；每个节点的并发 |
+| `topic` | required | Cannot be changed |
+| `ackDeadlineMs` | 30000 | 100 ms to 1 hour |
+| `maxAttempts` | 0 | Failures before a message becomes a dead letter; 0 retries forever |
+| `minBackoffMs`, `maxBackoffMs` | 1000, 600000 | Doubles with each failure |
+| `retentionMs` | 7 days | How long unacknowledged messages are kept, dead letters included; 1 minute to 31 days |
+| `ordered` | false | Messages of a tenant with the same `orderingKey` come in order, each after the one before was acknowledged. Cannot be changed |
+| `exactlyOnce` | false | Only the current delivery can be acknowledged, and an acknowledged message is not delivered again (except by a seek). The same ackId again within 60 seconds still succeeds, so an ack whose answer got lost can be repeated safely. Before it is acknowledged a message can still come twice, for example when its lease runs out or the leader changes |
+| `filter` | empty | By attributes; cannot be changed. For example `attributes.type = "order.paid" AND NOT attributes:test`; also `!=`, `hasPrefix(attributes.k, "v")`, `OR`, parentheses |
+| `maxTenantInflight` | 0 | Limit of one tenant's unacknowledged deliveries. Push subscriptions default to a quarter of `pushConcurrency`, so that one hanging endpoint cannot hold every connection |
+| `paused` | false | Stop delivering |
+| `pushEndpoint`, `pushConcurrency` | empty, 16 | Where to push; the concurrency per node |
 
-| 操作 | 说明 |
+| Request | |
 |---|---|
-| `GET /v1/subscriptions`、`GET`/`DELETE`★ `/v1/subscriptions/{s}` | |
-| `POST …/pull` | `{"max":10,"waitMs":0,"ackDeadlineMs":0}`，最多等 60 秒，有消息立即返回 |
-| `GET …/stream?maxOutstanding=100` | 每行一条 JSON 的长连接；未确认的达到上限就停，确认后继续；空行是心跳 |
-| `POST …/ack` | `{"ackIds":[…]}`，返回成功数和逐条失败原因 |
-| `POST …/nack` | 另可带 `delayMs`：多久后重投，不填按退避 |
-| `POST …/extend` | `deadlineMs`：从现在起的新期限，0 表示立即到期 |
-| `GET …/backlog?limit=100` | 总数、最老消息的年龄、积压最多的店铺 |
-| `GET …/tenants/{店铺}` | 该店铺的积压和在途 |
-| `GET …/dead?tenant=&limit=` | 死信 |
-| `POST …/dead/redrive` ★ | `{"tenant":"","limit":0}`，放回队列，次数清零 |
-| `POST …/purge` ★ | `{"tenant":"x"}` 或 `{"all":true}`，可加 `"deadOnly":true` |
-| `POST …/seek` ★ | `{"timeMs":…}` 或 `{"snapshot":"名字"}` |
+| `GET /v1/subscriptions`, `GET`/`DELETE`★ `/v1/subscriptions/{s}` | |
+| `POST …/pull` | `{"max":10,"waitMs":0,"ackDeadlineMs":0}`; waits up to 60 seconds and answers as soon as there is a message |
+| `GET …/stream?maxOutstanding=100` | A long-lived response with one JSON object per line. Stops at that many unacknowledged messages and goes on as they are settled; empty lines are heartbeats |
+| `POST …/ack` | `{"ackIds":[…]}`; the answer has the number that succeeded and why each other one failed |
+| `POST …/nack` | May have `delayMs`, when to deliver again; the backoff applies otherwise |
+| `POST …/extend` | `deadlineMs`: the new deadline from now; 0 ends the lease at once |
+| `GET …/backlog?limit=100` | Totals, the age of the oldest message, the tenants with the longest backlogs |
+| `GET …/tenants/{tenant}` | One tenant's backlog and deliveries in flight |
+| `GET …/dead?tenant=&limit=` | Dead letters |
+| `POST …/dead/redrive` ★ | `{"tenant":"","limit":0}`; puts them back in the queue with no failures |
+| `POST …/purge` ★ | `{"tenant":"x"}` or `{"all":true}`, optionally with `"deadOnly":true` |
+| `POST …/seek` ★ | `{"timeMs":…}` or `{"snapshot":"name"}` |
 
-## 快照
+## Snapshots
 
-`PUT /v1/snapshots/{名字}` ★ `{"subscription":"s","ttlMs":…}` 记下订阅此刻还没确认的消息，并保留它们和之后的消息，供 `seek`；默认 7 天。`GET /v1/snapshots`、`DELETE`★。
+`PUT /v1/snapshots/{name}` ★ with `{"subscription":"s","ttlMs":…}` remembers what the subscription has not acknowledged yet, and keeps those messages and all later ones for a `seek`; for 7 days by default. `GET /v1/snapshots`, `DELETE` ★.
 
-## 店铺
+## Tenants
 
-`PUT /v1/tenants/{店铺}` ★ **整体替换**该店铺的设置，`{}` 恢复默认：
+`PUT /v1/tenants/{tenant}` ★ **replaces all** of a tenant's settings; `{}` restores the defaults.
 
-| 字段 | 说明 |
+| Field | |
 |---|---|
-| `weight` | 份额，100 为正常，10 到 10000 |
-| `maxInflight`、`deliverPerSec` | 在途上限、投递限速 |
-| `publishPerSec`、`maxBacklog` | 发布限速、积压上限，超出返回 429 |
-| `paused` | 暂停投递 |
-| `pushEndpoint` | 覆盖订阅的推送地址 |
-| `shards` | 把热点店铺拆到几个分片。带 `orderingKey` 的消息按它固定分片；修改的前后之间不保证顺序。`{}` 不会取消拆分，要写 `"shards":1` |
+| `weight` | Its share: 100 is normal, 10 to 10000 |
+| `maxInflight`, `deliverPerSec` | Limits of deliveries in flight and of their rate |
+| `publishPerSec`, `maxBacklog` | Limits of publishing and of the backlog; beyond them the answer is 429 |
+| `paused` | Stop delivering |
+| `pushEndpoint` | Used instead of the subscription's |
+| `shards` | Spreads a hot tenant over several shards. Messages with an `orderingKey` stay on the shard of their key; order is not kept across a change. `{}` does not undo it, `"shards":1` does |
 
-## 发布被拒（429）
+## Refused publishes (429)
 
-除了店铺自己的 `publishPerSec`、`maxBacklog`，节点快满时：
+Besides a tenant's own `publishPerSec` and `maxBacklog`, a node that is filling up refuses publishes:
 
-- 一个店铺在一个 worker 上的消息数和字节数，不能超过那里**剩余**的空间，所以灌入的店最多占一半；
-- 一个 topic（每店只算前 64 条）不能超过剩余空间的 4 倍，没人消费的 topic 不会占满；
-- 任一副本所在节点的磁盘低于 `-min-free`（默认 1 GiB）时拒绝发布，确认和投递照常。
+- On one worker, a tenant may have no more messages, and no more bytes, than there is room **left**. A tenant that floods therefore gets half of the space at most.
+- A topic, counting only the first 64 messages of each tenant, may have no more than four times what is left. A topic nobody consumes does not take everything.
+- When the disk of any node with a replica has less than `-min-free` left (1 GiB by default), publishing stops. Delivering and acknowledging go on.
 
-## 推送
+## Push
 
-`POST` 到端点，正文是消息原文，2xx 视为确认。请求头：`X-GQ-Message-Id`、`X-GQ-Tenant`、`X-GQ-Attempt`、`X-GQ-Attr-<属性>`；
-设了 `GQ_PUSH_KEY` 时有 `X-GQ-Time` 和 `X-GQ-Signature: sha256=HMAC(key, time + "." + 正文)`。15 秒超时，不跟随重定向。
-一个店铺连续失败 5 次后暂停推送 5 秒，之后每次探测仍失败就加倍，最长 5 分钟，不影响其他店铺。
+A `POST` to the endpoint with the message as its body; any 2xx acknowledges it. Headers: `X-GQ-Message-Id`, `X-GQ-Tenant`, `X-GQ-Attempt` and `X-GQ-Attr-<attribute>`; with `GQ_PUSH_KEY` set, also `X-GQ-Time` and `X-GQ-Signature: sha256=HMAC(key, time + "." + body)`. The timeout is 15 seconds, and redirects are not followed.
 
-## 集群和监控
+After 5 failures in a row a tenant is held back for 5 seconds, then for twice as long each time a probe fails, up to 5 minutes. Other tenants are not affected.
 
-`GET /v1/cluster`（`local` 是所问节点上的组；全部 `settled` 之后才可以停下一个节点，否则可能丢掉多数）；`POST /v1/cluster/nodes/{id}/drain|undrain` ★；`DELETE /v1/cluster/nodes/{id}` ★；
-`/healthz`、`/readyz`（不要令牌）；`/metrics`（Prometheus，要令牌；计数只含本节点领导的分片，求和得全局）。
+## Cluster and monitoring
 
-建议告警：`gq_leaderless_groups > 0`、`gq_replica_lag_entries` 持续增长、`gq_disk_short == 1`、`gq_messages_aged_out_total` 增加（有消息过期没被消费）、`gq_read_failures_total` 增加、`gq_clock_offset_seconds` 超过几秒。
+| Request | |
+|---|---|
+| `GET /v1/cluster` | Nodes and leaders. `local` lists the groups on the node asked; stop another node only when all are `settled`, or a group could lose its majority |
+| `POST /v1/cluster/nodes/{id}/drain`, `…/undrain` ★ | |
+| `DELETE /v1/cluster/nodes/{id}` ★ | |
+| `GET /healthz`, `GET /readyz` | No token needed |
+| `GET /metrics` | Prometheus; needs a token. Counts cover the shards this node leads: add up the nodes |
+
+Worth an alert: `gq_leaderless_groups > 0`; `gq_replica_lag_entries` that keeps growing; `gq_disk_short == 1`; increases of `gq_messages_aged_out_total` (messages expired unconsumed) and `gq_read_failures_total`; `gq_clock_offset_seconds` beyond a few seconds.

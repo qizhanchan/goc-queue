@@ -1,228 +1,164 @@
-# goc-queue Roadmap
+# Roadmap
 
-日期：2026-12-26。**状态：M0–M6 已实现**，实测见 §8，与原计划的出入见 §9。
+> **Language**: English | [中文](roadmap.zh.md)
 
-用 goc 实现一个对标 Google Cloud Pub/Sub 的分布式消息队列。
-侧重点：电商平台上**大量小店铺**的场景，即**微型队列**和**多租户公平性**。
+As of 2026-12-26. **Milestones M0 to M6 are done**; section 8 has the measurements, section 9 what turned out differently, section 11 what comes next.
 
-## 1. 要解决的问题
+goc-queue is a distributed message queue in goc with the features of Google Cloud Pub/Sub. Its focus is an e-commerce platform with **very many small shops**: **micro queues** and **fairness between tenants**.
 
-电商平台的异步任务（订单事件、库存同步、webhook 回调 ISV、超时关单、导出报表）有几个特点：
+## 1. The problem
 
-- **队列数多、单个很小**：几十万到几百万店铺，按“店铺 × 事件类型”分队列时绝大部分是空闲的。
-- **流量极度倾斜**：大促时一个大店可能占掉大部分流量。
-- **要隔离**：大店积压不能让小店的一条订单消息排在几十万条后面；一个店铺的下游挂了，不能拖住消费者。
-- **顺序的粒度更细**：公平按店铺算，顺序通常只要求到单个订单。
+The background work of such a platform (order events, stock updates, webhooks to partners, closing unpaid orders, exporting reports) has a few traits:
 
-用现有方案的难处：Kafka 按 partition 消费，同一 partition 里大店堵住小店；每店一个 topic 或队列，元数据和资源开销撑不住。
+- **Many queues, each small.** Hundreds of thousands to millions of shops; with a queue per shop and event type, almost all are idle.
+- **Extremely uneven load.** During a sale one big shop can cause most of it.
+- **Isolation matters.** One message of a small shop must not wait behind hundreds of thousands of a big one, and a shop whose endpoint is down must not hold up the consumers.
+- **Order matters on a smaller scale.** Fairness is between shops; order is usually needed only within one purchase order.
 
-## 2. 调研结论
+What exists does not fit well. Kafka is consumed by partition, so a big shop blocks the small ones in its partition. A topic or queue per shop costs too much in metadata and resources.
 
-### 2.1 Pub/Sub 的特性
+## 2. Research
 
-| 特性 | Pub/Sub 的做法 | 本项目 |
+### 2.1 Features of Pub/Sub
+
+| Feature | In Pub/Sub | Here |
 |---|---|---|
-| topic / subscription 多对多扇出 | 每个订阅独立的确认进度 | M1 |
-| pull + ack / nack / 延长 ack 期限 | StreamingPull 或单次 pull | M1（长轮询） |
-| 流控 | 订阅端限制未确认的消息数和字节数 | M1 |
-| ordering key | key 内有序；单 key 发布上限 1 MBps | M3 |
-| 重试（指数退避）与死信 topic | 与顺序同时开启时，死信转发只是尽力而为 | M3，死信按租户归类 |
-| exactly-once | 只支持 pull 订阅 | M6 |
-| 过滤、seek、snapshot、保留期 | 订阅级过滤；按时间或快照回放 | M6 |
-| push 订阅 | HTTP 回调 | M6 |
-| schema、导出到 BigQuery | — | 不做 |
-| **按租户的公平性、权重、配额** | 调研中没有看到 | **M2，本项目的重点** |
-| **延时消息** | 调研中没有看到 | M3（超时关单需要） |
+| Topics fan out to subscriptions | Each has its own progress | M1 |
+| Pull, ack, nack, extending the deadline | StreamingPull or single pulls | M1 (long polling) |
+| Flow control | By number and bytes of unacknowledged messages | M1 |
+| Ordering keys | Ordered within a key; 1 MBps of publishing per key | M3 |
+| Retries with backoff, dead-letter topic | With ordering on, forwarding dead letters is best effort | M3, dead letters by tenant |
+| Exactly-once | Pull subscriptions only | M6 |
+| Filters, seek, snapshots, retention | Filters per subscription; replay by time or snapshot | M6 |
+| Push | HTTP callbacks | M6 |
+| Schemas, export to BigQuery | — | No |
+| **Fairness, weights and quotas per tenant** | Not found | **M2, the point of this project** |
+| **Delayed messages** | Not found | M3 (closing unpaid orders needs them) |
 
-最后两行只是本次搜索没查到，不代表确认 Pub/Sub 没有。
+"Not found" means that this research did not come across it, not that Pub/Sub is confirmed to lack it.
 
-### 2.2 相关系统的做法
+### 2.2 Related systems
 
-- **[Amazon SQS fair queues](https://docs.aws.amazon.com/en_gb/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-fair-queues.html)**：用 `MessageGroupId` 标识租户，按在途消息占比识别吵闹租户，优先投递其它租户的消息；不限速、不丢弃，消费者代码不用改。
-- **[Temporal Priority & Fairness](https://docs.temporal.io/develop/task-queue-priority-fairness)**：fairness key + 权重 + 优先级，按权重分配派发机会；文档说明它不保证精确比例，也不提供并发限制。
-- **[QuiCK（Apple CloudKit，SIGMOD 2021）](https://rmarcus.info/dbscholar/papers/6256)**：建在 FoundationDB 上，每个用户一个逻辑队列，规模到百亿级。说明“微型队列”应当是索引里的逻辑结构，而不是物理队列。
-- **[shuffle sharding](https://grafana.com/docs/loki/latest/operations/shuffle-sharding/)**：每个租户分到一小组消费者，限制一个坏租户的影响面。
-- **[Kafka share groups（KIP-932）](https://www.confluent.io/blog/kafka-queue-semantics-share-consumer-ga/)**：按条确认、消费并发不再受 partition 数限制；解决的是队列语义，不是租户公平。
-- **DRR（deficit round robin）**：按租户轮转、用 deficit 处理大小不一的消息。弱点是租户很多时一轮很长，延迟随活跃租户数增长，需要给“刚活跃的租户”单独的快通道。
+- **[Amazon SQS fair queues](https://docs.aws.amazon.com/en_gb/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-fair-queues.html)** name the tenant in `MessageGroupId`, recognise noisy ones by their share of the messages in flight, and deliver the others' first. Nothing is throttled or dropped, and consumers need no change.
+- **[Temporal Priority & Fairness](https://docs.temporal.io/develop/task-queue-priority-fairness)** has fairness keys, weights and priorities. Its documentation says that proportions are not exact and that it does not limit concurrency.
+- **[QuiCK (Apple CloudKit, SIGMOD 2021)](https://rmarcus.info/dbscholar/papers/6256)** keeps a logical queue per user on FoundationDB, tens of billions of them. It shows that a micro queue should be a structure in an index, not a physical queue.
+- **[Shuffle sharding](https://grafana.com/docs/loki/latest/operations/shuffle-sharding/)** gives each tenant a small group of consumers, which limits how far a bad one reaches.
+- **[Kafka share groups (KIP-932)](https://www.confluent.io/blog/kafka-queue-semantics-share-consumer-ga/)** acknowledge single messages and free consumers from the number of partitions. They add queue semantics, not fairness between tenants.
+- **Deficit round robin** goes round the tenants and handles messages of different sizes. With many tenants a round is long and latency grows with their number, so tenants that just became active need a fast lane.
 
-## 3. 核心设计
+## 3. Design
 
-### 3.1 概念模型
+The current design is described in [architecture.md](design/architecture.md). The main decisions:
 
-```
-namespace ── topic ── subscription（独立进度、独立公平策略）
-消息 = data + attributes + tenantKey + orderingKey? + deliverAt?
-微型队列 = (subscription, tenantKey)   首次发布时隐式出现，空了就消失
-```
+- **Two keys.** The tenant (a shop) is the unit of fairness, quotas, pausing and statistics. The ordering key (a purchase order) is the unit of order within a tenant and may be left out. Consumers only know the subscription; the broker decides whose message is next.
+- **A micro queue is an entry in an index**, with no thread, file or raft group of its own. Messages go to segment files shared by the shard. The target is at most 200 bytes per queue, not counting its messages.
+- **Fair scheduling in O(1)**: weighted deficit round robin, a fast lane for tenants that just became active, a limit relative to the deliveries in flight, and pausing, rates and quotas per tenant. Shards are weighted by the tenants waiting in them.
+- **A fixed number of shards**, each a raft group with 3 replicas, plus a meta group. Publishes and acks go through raft; leases and scheduler state are only in the leader's memory.
+- **One multi-raft driver**: a few worker threads each run many groups on the pure `raft.Core` of [goc-raft](https://github.com/qizhanchan/goc-raft), share a log and its fsyncs, and send messages in batches over one connection per node.
+- **HTTP/JSON only.** goc's standard library has no gRPC.
 
-两级 key 是与 Pub/Sub 的主要区别：
+## 4. Milestones
 
-- `tenantKey`（店铺）：公平、配额、暂停、积压统计的单位。
-- `orderingKey`（订单号）：租户内的顺序单位，可不填。
-
-消费者只订阅 subscription，不需要知道有多少店铺；由 broker 决定下一条给谁。
-
-### 3.2 微型队列的成本目标
-
-- 无积压的队列**不占任何状态**（只有配置过权重或配额的租户保留一条记录）。
-- 有积压的队列只是内存里的一个小结构（游标、链表头尾、调度状态），目标 ≤ 200 字节（不含每条消息的索引项）。
-- 不为队列建线程、文件或 raft 组。消息写进**分片共享的段日志**，队列是日志上的索引。
-
-### 3.3 公平调度
-
-每个分片上的每个订阅有一个调度器，只有“有可投递消息且没被限制”的租户在环里，选择开销是 O(1)：
-
-1. **加权 DRR**：按消息数和字节数记账，权重可配（付费等级）。
-2. **新活跃租户快通道**：刚从空变为非空的租户先服务一次（思路同 FQ-CoDel），小店偶发的一条消息不用等完整一轮。
-3. **在途上限**：单租户最多占订阅在途容量的一部分，避免慢租户占满消费者；没有别人等待时不限制。
-4. **租户级控制**：暂停、限速（令牌桶）、积压上限、发布配额。
-5. **优先级**：少量档位（如 订单 > 营销），档内仍按上面的规则。
-6. 后续：按处理耗时（投递到 ack）记账，应对不同租户消息处理成本差很多的情况。
-
-**跨分片公平**：每个分片内公平不等于全局公平。如果分片 A 只有 1 个大店、分片 B 有 1000 个小店，而消费者给两个分片同样的额度，大店就拿到一半。做法：分片上报活跃权重和，客户端或网关按比例分配 pull 额度。
-
-**热点大租户**：默认一个租户落在一个分片；超过单分片能力时拆到多个分片，有 orderingKey 的消息按 orderingKey 固定分片（M6）。
-
-### 3.4 分布式（raft）
-
-- **固定数量的分片**（如 64），`hash(namespace, tenantKey)` 决定分片；每个分片一个 raft 组，3 副本。另有一个 meta 组管 topic、订阅、配额和分片放置。
-- **走 raft 的**：发布、ack / 游标推进、死信、延时消息、配置。批量提交。
-- **只在 leader 内存的**：租约（在途消息）、调度器状态。leader 切换后在途消息会重投，即默认 at-least-once。投递次数定期落 raft。
-- **不能直接用 goc-leap 现有的 raft 驱动**：`open-pkg/raft` 的 `Raft` 层每个组有自己的 raft 线程、apply 线程、每 peer 发送线程和独立 WAL，几十个组就是几百个线程和几十路 fsync；`internal/raftnode` 目前也只跑一个 meta 组。
-- **做法**：复用纯状态机 `raft.Core`（Step / Tick / Ready，无 I/O），本项目写一个 multi-raft 驱动：少量工作线程各管一批组、共享 WAL 合并 fsync、节点间一条连接批量发消息、心跳合并、统一快照。
-- 依赖方式：`goc.mod` 按版本依赖 [goc-raft](https://github.com/qizhanchan/goc-raft)（从 goc-leap 的 `open-pkg/raft` 独立出来）；库需要改时改在 goc-raft 并发新版本。
-
-### 3.5 服务与接口
-
-- HTTP/JSON（发布、pull、ack、modack、管理面、`/metrics`）。goc 标准库没有 gRPC，不做 gRPC，也不兼容 Google 官方客户端。
-- 接入层用 `net/http` 的 `ServePerCore`；raft 和磁盘 I/O 在专门线程，参考 qsearchd。
-- 任意节点可接请求，转发给对应分片的 leader。
-
-### 3.6 目录
-
-```
-goc-queue/
-  cmd/gqd/          服务
-  cmd/gqctl/        管理命令
-  cmd/gqbench/      压测与公平性场景
-  internal/{storage, queue, sched, shard, multiraft, meta, server, config}
-  docs/design/
-```
-
-分片从第一天起就写成确定性状态机（命令进、应用出，不读时钟和随机数，时间戳随命令带入），M4 接 raft 时不用返工。
-
-## 4. 里程碑
-
-| 阶段 | 内容 | 验收 |
+| Milestone | Content | Accepted when |
 |---|---|---|
-| **M0 骨架** | 模块、约定文档、设计文档（存储格式、命令集、API）；multi-raft 可行性小验证（多个 `Core` + 共享 WAL） | 能编译、测试能跑；验证结论写进设计文档 |
-| **M1 单节点核心** | 段日志 + 索引；topic / subscription / publish / pull / ack / nack / modack；租约与超时重投；流控；重启恢复；HTTP | 端到端测试；`kill -9` 后已确认写入的消息不丢 |
-| **M2 微型队列与公平** | tenantKey、调度器（3.3 的 1–4）、租户级指标；确定性模拟器 + `gqbench` 场景 | 见 §5 的公平性指标 |
-| **M3 电商语义** | orderingKey、延时消息、退避重试、死信（按租户查看和重放）、发布去重、优先级 | 顺序与重试组合的测试；重试不阻塞同租户的其它 orderingKey |
-| **M4 分布式** | meta 组、multi-raft 分片、leader 转发、快照、节点加入和移除 | 3 节点；杀 leader、网络分区下不丢已确认消息；模拟故障测试 |
-| **M5 运维** | 分片均衡、配额与限流管理、积压与延迟监控、优雅停机与 leader 移交 | 滚动重启不中断服务 |
-| **M6 扩展** | push 订阅（按店铺端点熔断）、过滤、seek / snapshot、热点租户拆分、exactly-once、streaming pull | 按项另定 |
+| **M0** Skeleton | Module, design, trial of multi-raft on a shared log | It builds and tests run |
+| **M1** One node | Segments and index; topics, subscriptions, publish, pull, ack, nack, extend; leases; flow control; recovery; HTTP | No confirmed message is lost by `kill -9` |
+| **M2** Micro queues and fairness | Tenants, the scheduler, a simulator with virtual time, `gqbench` | See section 5 |
+| **M3** Commerce | Ordering keys, delays, backoff, dead letters per tenant, deduplication, priorities | A retry does not block the tenant's other ordering keys |
+| **M4** Distribution | Meta group, multi-raft shards, forwarding, snapshots, nodes joining and leaving | With 3 nodes, killing leaders and cutting the network loses nothing confirmed |
+| **M5** Operations | Balancing, limits, metrics, graceful shutdown with hand-over | A rolling restart does not interrupt service |
+| **M6** Extensions | Push with a circuit breaker per tenant, filters, seek and snapshots, splitting hot tenants, exactly-once, streaming pull | Each on its own |
 
-M2 放在分布式之前：公平调度是本项目的价值所在，单节点上改起来快，先验证清楚。
+## 5. Targets
 
-## 5. 目标指标（建议值，M1 后按实测校准）
+Fairness:
 
-**公平性**（模拟器和实机都测）：
+- Of 100,000 tenants one publishes 80% of the load and has a standing backlog: the others' p99 latency is at most twice what it is without it.
+- Among tenants with a standing backlog, the Jain index of deliveries normalised by weight is at least 0.95.
+- When everything of one tenant fails, the others lose at most 10% of their throughput.
 
-- 10 万租户，其中一个发布 80% 的流量并持续积压：其余租户的 p99 端到端延迟不超过无大店时的 2 倍。
-- 长期有积压的租户之间，按权重归一化后的 Jain 公平指数 ≥ 0.95。
-- 一个租户的消费全部失败时，其它租户吞吐下降不超过 10%。
+Scale, on one node (a development machine with 10 cores):
 
-**规模与性能**（单节点，10 核开发机）：
+- A million active micro queues of one message each, with at most 200 MB for the queues' structures.
+- At least 100,000 messages of 1 KB per second published in batches, durably.
+- p99 from publishing to delivery under 10 ms when idle.
 
-- 100 万个活跃微型队列（各 1 条积压）可运行，队列结构内存 ≤ 200 MB。
-- 1 KB 消息、批量发布：≥ 10 万条/秒（持久化，含 fsync 合并）。
-- 空载系统发布到投递 p99 < 10 ms。
+## 6. Risks
 
-## 6. 风险
-
-| 风险 | 应对 |
+| Risk | Answer |
 |---|---|
-| multi-raft 驱动是新代码，正确性风险最大 | M0 先验证；复用已测过的 `Core`；M4 做确定性故障模拟 |
-| goc 还在演进，可能撞到编译器或标准库缺陷 | 照 goc-leap 的做法记最小复现；修复单独提交到 goc |
-| 长期积压的索引占内存 | M1 全内存索引加积压上限；之后再做冷索引落盘 |
-| 一条长期未 ack 的消息拖住整个段不能回收 | 段回收时搬迁少量存活消息 |
+| The multi-raft driver is new code and the greatest risk to correctness | Reuse a tested `Core`; tests that inject failures |
+| goc is still evolving: bugs in the compiler or the standard library | Record a minimal reproduction, fix it in goc |
+| The index of a long backlog takes memory | Limits now, a cold index on disk later |
+| One old message keeps a whole segment on disk | Move the few that are left |
 
-## 7. 采用的默认选择
+## 7. Defaults chosen
 
-1. 两级 key（`tenantKey` 管公平，`orderingKey` 管顺序）。
-2. 只做 HTTP/JSON，不做 gRPC，不兼容 Google Pub/Sub 客户端。
-3. raft 依赖独立发布的 goc-raft，复用 `Core`，multi-raft 驱动写在本项目。
-4. 规模按 §5 估计。如果你有真实数字（店铺数、峰值 TPS、消息大小、积压时长），以你的为准。
-5. 默认投递语义 at-least-once，exactly-once 放到 M6。
+Two keys; HTTP/JSON without gRPC or compatibility with Google's clients; at-least-once by default, exactly-once per subscription.
 
-## 8. 实测（2026-12-26）
+## 8. Measurements (2026-12-26)
 
-环境：Apple 芯片笔记本（10 核、32 GB），压测端、所有节点在同一台机器，期间有别的编译任务（load 12–50），**数字波动很大，只能当量级看**。
-macOS 的 `fsync` 不保证断电落盘。没有在 Linux 上编译或测过。
+On a laptop with Apple silicon (10 cores, 32 GB), with the load generator and all nodes on the same machine and other builds running (load 12 to 50). **The numbers vary a lot: read them as orders of magnitude.** On macOS `fsync` does not guarantee durability across a power failure. The tests also pass on Linux (x86-64 in CI, arm64 in a container), but nothing has been measured there yet.
 
-| 指标 | 目标 | 实测 |
+| | Target | Measured |
 |---|---|---|
-| 单节点发布，1 KB、每批 100 条 | ≥ 10 万/秒 | 27–76 万/秒 |
-| 单节点消费（拉取加确认） | — | 23–51 万/秒 |
-| 单节点发布，每次 1 条、200 连接 | — | 1.6–1.7 万/秒 |
-| 三节点三副本，同机 | — | 发布 8.6–17.6 万/秒，消费 8.4–21.5 万/秒 |
-| 轻载时发布到投递 p99（1 万/秒） | < 10 ms | 4–26 ms，随机器负载变化，**未稳定达标** |
-| 100 万微型队列各 1 条 | 队列结构 ≤ 200 MB | 整个进程约 960 MB。队列结构本身估算约 300 字节一个，**未达标** |
-| 积压店铺按权重的 Jain 指数 | ≥ 0.95 | 1.00（模拟器） |
-| 有店铺全部失败时，其余吞吐下降 | ≤ 10% | 0（模拟器） |
-| 大店灌入时小店 p99 | ≤ 无大店时的 2 倍 | 模拟器：不变；真实压测：约 1.4–5 倍，**未达标** |
+| Publish, one node, 1 KB in batches of 100 | ≥ 100,000/s | 270,000 to 760,000/s |
+| Consume (pull and ack), one node | — | 230,000 to 510,000/s |
+| Publish one message per request, 200 connections | — | 16,000 to 17,000/s |
+| Three nodes with three replicas, one machine | — | publish 86,000 to 176,000/s, consume 84,000 to 215,000/s |
+| p99 from publishing to delivery at 10,000/s | < 10 ms | 4 to 26 ms depending on the machine's load, **not met reliably** |
+| A million micro queues of one message | ≤ 200 MB of structures | About 960 MB for the whole process, an estimated 300 bytes per queue: **not met** |
+| Jain index by weight | ≥ 0.95 | 1.00 (simulator) |
+| Loss of the others when one tenant fails | ≤ 10% | 0 (simulator) |
+| p99 of small shops when a big one floods | ≤ 2 times | Unchanged in the simulator; 1.4 to 5 times under real load: **not met** |
 
-最后一项：大店先灌 20 万条积压，再以 4 倍流量持续发布。单节点小店 p99 从 4–26 ms 变为 20–140 ms，三节点从 32 ms 变为 46 ms，小店吞吐不受影响。
-增加的部分主要是等消费者空出来：没有大店时消费者大多闲着，有大店时一直在忙（每次处理 20 ms）。
-同样的场景用一条普通队列，模拟器里小店的 p99 是 12 秒。
+For the last one, the big shop first builds a backlog of 200,000 messages and then publishes four times what the small ones do. Their throughput does not suffer. What grows is mostly the wait for a consumer to be free: without the big shop consumers are mostly idle, with it they are always busy, 20 ms at a time. In the simulator, a plain queue gives the small shops a p99 of 12 seconds in the same situation.
 
-正确性：
-- 混沌测试（随机杀节点、断网，同时发布和按序消费）12 轮以上，每轮 3–5 万条，确认过的消息无丢失、无乱序。
-- 反复 `kill -9`（日志很小，不断打快照）4 轮，共约 188 万条确认消息，无丢失，已确认的不再出现。
-- 滚动重启三个节点，约 2 万条无丢失，发布 p99 56–59 ms，最长 0.2–0.9 秒。
+Correctness:
 
-## 9. 与原计划的出入
+- Chaos test (killing nodes and cutting the network at random while publishing and consuming in order): over 12 runs of 30,000 to 50,000 messages, no confirmed message lost or out of order.
+- `kill -9` again and again with small logs that force constant snapshots: 4 runs with 1.88 million confirmed messages in all; none lost, and none that was acknowledged came back.
+- Rolling restart of three nodes: 20,000 messages, none lost; publish p99 of 56 to 59 ms, at most 0.2 to 0.9 s.
 
-- 单节点一开始就跑在 multi-raft 上（一票的组），没有先写单机版再改。
-- 没有 namespace，用名字前缀（`team.orders`）代替。
-- 死信留在原订阅里按店铺查看和重放，没有做转发到死信 topic。
-- 按处理耗时记账没做；“在途超过份额就让位”已覆盖慢租户的主要问题。
-- shuffle sharding 没做。
+## 9. What turned out differently
 
-## 10. 独立评估后的修复（2026-12-26）
+- A single node ran on multi-raft from the start, as groups with one vote.
+- No namespaces; use a prefix in names (`team.orders`).
+- Dead letters stay in their subscription, to be listed and redriven by tenant. They are not forwarded to a topic.
+- Tenants are not charged for processing time. Stepping back above one's share of the deliveries in flight covers most of what slow tenants cause.
+- No shuffle sharding.
 
-另一个 agent 只看代码评估了一轮，找到的问题都已修复，每条都有测试；带 † 的，确认过撤掉修复后测试会失败。
+## 10. Fixes after an independent review (2026-12-26)
 
-| 问题 | 修法 | 测试 |
+A second agent reviewed the code without trusting the documents. All it found has been fixed. For those marked †, the test was seen to fail without the fix.
+
+| Problem | Fix | Test |
 |---|---|---|
-| 旧快照覆盖刚安装的新快照，节点起不来 † | 快照文件的门闩 | `TestSnapshotRace` |
-| 空盘节点用原 id 重启，丢已确认的消息 † | incarnation、`-bootstrap` | `TestLostDisk`、`lost_disk` |
-| 复制窗口丢满后副本永远追不上 † | goc-raft v0.1.1 | `TestLostWindowIsResent` |
-| 段文件占满句柄后退出 | 每分片最多开 3 个 | `TestFewOpenFiles` |
-| 磁盘将满 | 预留空间，拒绝发布，继续投递 | `TestDiskShort` |
-| 全标 `high` 拿走 80% 投递 | 先店铺后优先级 | `TestPriorityIsWithinATenant`、`one_shop_cannot_take_over` |
-| 一个店或没人消费的 topic 堵住别人发布 † | 动态阈值 | `TestCrowding` |
-| 清空、重放一个店作废全部租约 | 按店处理 | `TestDrop`、`TestPurgeOneShop` |
-| 被隔离的旧 leader 重投已确认的消息 † | leader 租约 | `TestCutOffLeader` |
-| ack 应答丢失后重试得到 conflict † | 记住是哪次投递 | `TestAckOnce`、`TestCutOffLeader` |
-| 拆分店铺的 `dedupId` 失效 †；缩小拆分后找不到旧分片 | 按 id 选分片；记住最大拆分数 | `TestSplitDedup` |
-| 无关订阅拖慢发布（300 个时约慢一半） | 按 topic 索引；修后持平 | 压测 |
-| 系统时间跳变误删消息 | 平滑时钟 | `TestClock` |
-| 快照发送完成事件丢失；发送队列不限字节 | 等待入队；64 MB 上限 | 无专门测试 |
-| 新店不断涌入时老店饿死；过期清理跟不上 | 每 8 个新店轮一次老店；从最老的开始，遇到够新的就停 | `TestOldTenantsMove`、`TestSweepKeepsUp` |
+| An old snapshot replaced one just installed, and the node did not start † | A gate for the snapshot file | `TestSnapshotRace` |
+| A node with an empty disk restarted under its old id lost confirmed messages † | Incarnations, `-bootstrap` | `TestLostDisk`, `lost_disk` |
+| A replica never caught up once a whole window of appends was lost † | goc-raft v0.1.1 | `TestLostWindowIsResent` |
+| Segment files used up the open files, and the process exited | At most 3 open per shard | `TestFewOpenFiles` |
+| A disk filling up | A reserve: refuse publishes, go on delivering | `TestDiskShort` |
+| Marking everything `high` took 80% of the deliveries | Tenants first, then priorities | `TestPriorityIsWithinATenant`, `one_shop_cannot_take_over` |
+| One tenant, or a topic without consumers, kept others from publishing † | Dynamic thresholds | `TestCrowding` |
+| Purging or redriving one tenant voided everybody's leases | Done per tenant | `TestDrop`, `TestPurgeOneShop` |
+| A leader that was cut off delivered acknowledged messages again † | Leader leases | `TestCutOffLeader` |
+| Repeating an ack whose answer was lost gave a conflict † | Remember which delivery was acknowledged | `TestAckOnce`, `TestCutOffLeader` |
+| `dedupId` did not work for split tenants †; after splitting less, old shards were not searched | Choose the shard by the id; remember the highest split | `TestSplitDedup` |
+| Subscriptions of other topics slowed publishing (by half with 300) | An index by topic; no slowdown now | benchmark |
+| A jump of the system clock expired messages | A smooth clock | `TestClock` |
+| The end of sending a snapshot could go unnoticed; send queues were not bounded in bytes | Wait for room; 64 MB per node | none of its own |
+| New tenants starved waiting ones; expiry did not keep up | A turn after every 8 new ones; expire oldest first | `TestOldTenantsMove`, `TestSweepKeepsUp` |
 
-混沌测试现在一直随机丢 3% 的 raft 帧、放慢快照，结束时逐条比对三个副本的状态摘要。
-数据目录格式变了，0.1.0 的数据目录不能直接用。
+The chaos test now also loses 3% of raft's frames and slows snapshots down all along, and in the end compares the state of the three replicas.
 
-修复后的压测（同一台笔记本，短测，load 7–13）：单节点发布 38–52 万/秒；三节点 19 万/秒；
-小店 p99，单节点 4 → 21 ms，三节点 19 → 34 ms（大店灌入前 → 后）。三节点达到 2 倍以内的目标，单节点没有。
+After the fixes, on the same laptop (short runs, load 7 to 13): 380,000 to 520,000 messages/s published on one node and 190,000/s on three. When the big shop floods, the small ones' p99 goes from 4 to 21 ms on one node and from 19 to 34 ms on three, so three nodes meet the target and one does not.
 
-## 11. 之后
+## 11. Next
 
-1. 确定性故障模拟：在虚拟时间里注入丢包、慢 fsync、写到一半崩溃、磁盘满；在 Linux 上做断电测试。
-2. 独立压测机上重测延迟和公平目标。
-3. 可试用门槛：TLS、按 topic 授权、一个主力语言 SDK、备份恢复、跨版本滚动升级。
-4. 规模：配置增量下发，队列结构瘦身，冷索引落盘。
+1. Deterministic fault simulation in virtual time: lost messages, slow fsyncs, crashes in the middle of a write, full disks. Power-failure tests on Linux.
+2. Latency and fairness measured on machines of their own.
+3. What a trial in production needs: TLS, authorization per topic, a client library, backup and restore, rolling upgrades across versions.
+4. Scale: sending changes of the configuration instead of all of it, smaller queue structures, a cold index on disk.
 
-暂不做：gRPC 或兼容 Google 客户端、在线改分片数、跨地域复制、继续刷吞吐。
+Not now: gRPC or compatibility with Google's clients, changing the number of shards online, replication across regions, more raw throughput.

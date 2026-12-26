@@ -7,7 +7,9 @@ import base64, collections, concurrent.futures, hashlib, hmac, http.client, http
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GQD = os.path.join(ROOT, "bin", "gqd")
-BASE = 40000 + os.getpid() % 900 * 10  # each process its own ports, so tests run side by side
+# Each process has its own ports, so tests run side by side; they are below the
+# range Linux takes the ports of outgoing connections from.
+BASE = 26000 + os.getpid() % 600 * 10
 TOKEN, ADMIN, PUSHKEY = "client-test", "admin-test", "push-test"
 
 
@@ -415,6 +417,7 @@ def crash_with_snapshots(tmp):
     n.topic("t")
     n.sub("s", "t", ackDeadlineMs=60000)
     confirmed, acked, i = set(), set(), 0
+    doubt = set()  # their ack was sent and its answer lost with the process: either outcome is right
     for life in range(5):
         killer = threading.Timer(1.5 + life * 0.13, lambda: n.p.kill())
         killer.start()
@@ -427,8 +430,11 @@ def crash_with_snapshots(tmp):
                 if i % 100 == 0:  # leave a backlog, with holes
                     ms = n.pull("s", 60)
                     keep = [m for m in ms if int(text(m)) % 7]
+                    names = {text(m).strip() for m in keep}
+                    doubt |= names
                     assert ms and (not keep or n.ack("s", keep)["ok"] == len(keep))
-                    acked.update(text(m).strip() for m in keep)
+                    doubt -= names
+                    acked |= names
         except OSError:
             pass
         n.p.wait()
@@ -437,8 +443,9 @@ def crash_with_snapshots(tmp):
         n.start().ready()
     n.sub("s", "t", ackDeadlineMs=1000)
     got = [text(m).strip() for m in n.drain("s", len(confirmed - acked) + 60, 6)]
-    missing, back = confirmed - acked - set(got), acked & set(got)
-    print(f"    {len(confirmed)} confirmed, {len(acked)} acked")
+    gone = confirmed - acked - set(got)
+    missing, back = gone - doubt, acked & set(got)
+    print(f"    {len(confirmed)} confirmed, {len(acked)} acked, {len(doubt)} in doubt of which {len(gone & doubt)} were")
     assert len(confirmed) > 3000 and not missing and not back, (len(missing), len(back))
     snaps = [f for f in os.listdir(f"{tmp}/n1/groups/1")]
     assert "snap" in snaps

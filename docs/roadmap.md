@@ -198,7 +198,7 @@ macOS 的 `fsync` 不保证断电落盘。没有在 Linux 上编译或测过。
 |---|---|---|
 | 旧快照覆盖刚安装的新快照，节点起不来 † | 快照文件的门闩 | `TestSnapshotRace` |
 | 空盘节点用原 id 重启，丢已确认的消息 † | incarnation、`-bootstrap` | `TestLostDisk`、`lost_disk` |
-| 复制窗口丢满后副本永远追不上 † | goc-raft v0.2.0 | `TestLostWindowIsResent` |
+| 复制窗口丢满后副本永远追不上 † | goc-raft v0.1.1 | `TestLostWindowIsResent` |
 | 段文件占满句柄后退出 | 每分片最多开 3 个 | `TestFewOpenFiles` |
 | 磁盘将满 | 预留空间，拒绝发布，继续投递 | `TestDiskShort` |
 | 全标 `high` 拿走 80% 投递 | 先店铺后优先级 | `TestPriorityIsWithinATenant`、`one_shop_cannot_take_over` |

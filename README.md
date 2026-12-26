@@ -45,3 +45,7 @@ HTTP 和节点间连接都是明文，跨不可信网络请放在 TLS 代理或�
 - [docs/api.md](docs/api.md)：HTTP 接口
 - [docs/design/architecture.md](docs/design/architecture.md)：设计、不变式、已知限制
 - [docs/roadmap.md](docs/roadmap.md)：调研、里程碑、实测结果
+
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。

@@ -17,9 +17,11 @@ Also: ordering keys, delayed messages, retries with backoff, dead letters, dedup
 
 ## Building
 
-Needs [goc](https://github.com/qizhanchan/goc) 0.1.1 or later. On macOS 15 or later with Apple silicon:
+Needs [goc](https://github.com/qizhanchan/goc) 0.1.4 or later. On macOS 15 or later with Apple silicon:
 
 ```bash
+brew trust --formula qizhanchan/tap/goc   # recent versions of Homebrew load only what you trust
+brew tap qizhanchan/tap
 brew install qizhanchan/tap/goc
 ```
 

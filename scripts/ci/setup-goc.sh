@@ -2,10 +2,10 @@
 # Installs LLVM 22 and a released goc on a GitHub runner (Ubuntu 24.04 x86-64
 # or macOS arm64), and puts both on the PATH of the later steps.
 set -euo pipefail
-version=0.1.1
+version=0.1.4
 case "$(uname -s)-$(uname -m)" in
-  Linux-x86_64) target=linux-amd64 sum=45beb54364d25dd4974e8fffc8f3b06103ec0d9b53de91dffc26794cf88f53fe ;;
-  Darwin-arm64) target=darwin-arm64 sum=b10172eba914868e790403e3089ba07b6e2c2c6a5c85ebf7c659fa9e308bae99 ;;
+  Linux-x86_64) target=linux-amd64 sum=2dd326064698276d9989bc3ff4b5bbfd1525251beb10efce8cd9bf8d255298f0 ;;
+  Darwin-arm64) target=darwin-arm64 sum=339d13d2daacb9c763eac1a4fb484bacb745af560ff563842c8c15022baff696 ;;
   *) echo "no released goc for $(uname -s) $(uname -m)" >&2; exit 1 ;;
 esac
 if [ "$(uname -s)" = Linux ]; then

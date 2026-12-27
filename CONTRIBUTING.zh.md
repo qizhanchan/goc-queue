@@ -6,7 +6,7 @@
 
 ## 构建和测试
 
-需要 goc 0.1.1 以上（见 [README](README.zh.md#构建)）；HTTP 测试需要 Python 3.9 以上，只用标准库。
+需要 goc 0.1.4 以上（见 [README](README.zh.md#构建)）；HTTP 测试需要 Python 3.9 以上，只用标准库。
 
 ```bash
 scripts/check.sh                    # CI 跑的全部检查

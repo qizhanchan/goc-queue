@@ -6,7 +6,7 @@ Issues and pull requests are welcome, in English or Chinese. For a larger change
 
 ## Building and testing
 
-You need goc 0.1.1 or later (see the [README](README.md#building)) and Python 3.9 or later for the HTTP tests, which use nothing beyond its standard library.
+You need goc 0.1.4 or later (see the [README](README.md#building)) and Python 3.9 or later for the HTTP tests, which use nothing beyond its standard library.
 
 ```bash
 scripts/check.sh                    # everything CI runs

@@ -17,9 +17,11 @@
 
 ## 构建
 
-需要 [goc](https://github.com/qizhanchan/goc) 0.1.1 以上。macOS 15 以上、Apple 芯片：
+需要 [goc](https://github.com/qizhanchan/goc) 0.1.4 以上。macOS 15 以上、Apple 芯片：
 
 ```bash
+brew trust --formula qizhanchan/tap/goc   # 新版 Homebrew 只加载已信任的公式
+brew tap qizhanchan/tap
 brew install qizhanchan/tap/goc
 ```
 

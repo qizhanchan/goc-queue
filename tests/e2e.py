@@ -539,14 +539,14 @@ def rolling_restart(tmp):
             time.sleep(0.01)
 
     def consume(w):
-        while not stop.is_set() or len(got) < len(sent):
+        while not done.is_set() or len(got) < len(sent):
             ms = any_node(w, lambda n: n.pull("s", 100, 200))
             if ms:
                 any_node(w, lambda n: n.ack("s", ms))
                 got.update(text(m) for m in ms)
-            elif stop.is_set() and time.time() > limit[0]:
+            elif done.is_set() and time.time() > limit[0]:
                 return
-    limit = [0]
+    limit, done = [0], threading.Event()  # done: all that will be sent is in sent
     ts = [threading.Thread(target=produce, args=(w,)) for w in range(3)] + [threading.Thread(target=consume, args=(w,)) for w in range(3)]
     [t.start() for t in ts]
     for n in ns:
@@ -555,9 +555,11 @@ def rolling_restart(tmp):
         time.sleep(1)
         n.start().ready()
     time.sleep(1.5)
-    limit[0] = time.time() + 15
     stop.set()
-    [t.join() for t in ts]
+    [t.join() for t in ts[:3]]
+    limit[0] = time.time() + 15
+    done.set()
+    [t.join() for t in ts[3:]]
     assert len(sent) > 300 and not set(sent) - got, (len(sent), len(set(sent) - got))
     slow.sort()
     print(f"    {len(sent)} messages, publish p99 {slow[int(len(slow) * .99)] * 1000:.0f} ms, max {slow[-1] * 1000:.0f} ms, {len(errors)} retried calls")
